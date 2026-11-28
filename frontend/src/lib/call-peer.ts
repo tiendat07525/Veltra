@@ -6,6 +6,8 @@ export interface CallPeerOptions {
   send: (signal: CallSignal) => void;
   onRemoteStream: (stream: MediaStream) => void;
   onConnectionState: (state: RTCPeerConnectionState) => void;
+  // Video call: the offer asks for the other side's video even when this side sends none
+  receiveVideo?: boolean;
   // Tests pass a fake
   createConnection?: (config: RTCConfiguration) => RTCPeerConnection;
 }
@@ -40,6 +42,9 @@ export class CallPeer {
   async offer(): Promise<void> {
     const pc = this.reset(newSid());
     const sid = this.sid!;
+    if (this.options.receiveVideo && this.options.localStream.getVideoTracks().length === 0) {
+      pc.addTransceiver('video', { direction: 'recvonly' });
+    }
     const offer = await pc.createOffer();
     if (this.pc !== pc) return;
     await pc.setLocalDescription(offer);

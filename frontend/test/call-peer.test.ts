@@ -21,6 +21,10 @@ class FakePC {
   addTrack(track: unknown) {
     this.added.push(track);
   }
+  transceivers: { kind: string; init: RTCRtpTransceiverInit }[] = [];
+  addTransceiver(kind: string, init: RTCRtpTransceiverInit) {
+    this.transceivers.push({ kind, init });
+  }
   async createOffer() {
     return { type: 'offer' as const, sdp: `offer-${FakePC.all.indexOf(this)}` };
   }
@@ -141,5 +145,35 @@ describe('CallPeer', () => {
     await peer.handle({ type: 'offer', sid: 's', sdp: 'o' });
     expect(FakePC.all).toHaveLength(0);
     expect(sent).toEqual([]);
+  });
+
+  it('video call: an offer without a camera still asks for the other side\'s video', async () => {
+    const audioOnly = { getTracks: () => [track], getVideoTracks: () => [] } as unknown as MediaStream;
+    const peer = new CallPeer({
+      iceServers: [],
+      localStream: audioOnly,
+      send: (s) => sent.push(s),
+      onRemoteStream: onRemote,
+      onConnectionState: onState,
+      receiveVideo: true,
+      createConnection: (config) => new FakePC(config) as unknown as RTCPeerConnection,
+    });
+    await peer.offer();
+    expect(FakePC.all[0].transceivers).toEqual([{ kind: 'video', init: { direction: 'recvonly' } }]);
+
+    // With a camera, its track is offered as usual: no extra transceiver
+    const cam = { kind: 'video' };
+    const withCamera = { getTracks: () => [track, cam], getVideoTracks: () => [cam] } as unknown as MediaStream;
+    await new CallPeer({
+      iceServers: [],
+      localStream: withCamera,
+      send: (s) => sent.push(s),
+      onRemoteStream: onRemote,
+      onConnectionState: onState,
+      receiveVideo: true,
+      createConnection: (config) => new FakePC(config) as unknown as RTCPeerConnection,
+    }).offer();
+    expect(FakePC.all[1].transceivers).toEqual([]);
+    expect(FakePC.all[1].added).toEqual([track, cam]);
   });
 });
