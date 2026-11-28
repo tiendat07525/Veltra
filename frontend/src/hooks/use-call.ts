@@ -27,7 +27,7 @@ export const CALL_END_SCREEN_MS = 2_500;
 const RESTART_GAP_MS = 3_000;
 
 export type CallPhase =
-  // Asking for the microphone / waiting for POST /call
+  // Asking for the microphone (and camera) / waiting for POST /call
   | 'preparing'
   // Caller: ringing at the other side
   | 'outgoing'
@@ -52,10 +52,15 @@ export interface CallView {
   role: CallRole;
   micMuted: boolean;
   remoteMicMuted: boolean;
+  // Video call: my camera is off (turned off, or it could not be opened: no video track)
+  cameraOff: boolean;
+  remoteCameraOff: boolean;
   // When the call timer starts (ms): the server's acceptedAt, capped at the local clock (display only)
   connectedAt: number | null;
   // Ended screen text or an error
   message: string | null;
+  // A note during the call (camera could not be opened)
+  notice: string | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
 }
@@ -89,16 +94,32 @@ export const mediaErrorText = (err: unknown): string => {
   return 'Không mở được micro';
 };
 
-async function openMedia(media: CallMedia): Promise<MediaStream> {
-  void media;
+const AUDIO: MediaTrackConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+const VIDEO: MediaTrackConstraints = { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } };
+
+// The microphone, plus the camera for a video call. A camera that cannot be opened (none, refused,
+// in use) does not stop the call: it goes on with sound only (`cameraFailed`).
+async function openMedia(media: CallMedia): Promise<{ stream: MediaStream; cameraFailed: boolean }> {
   if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
     throw Object.assign(new Error('unsupported'), { name: 'Unsupported' });
   }
-  return navigator.mediaDevices.getUserMedia({
-    audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-    video: false,
-  });
+  if (media === 'video') {
+    try {
+      return { stream: await navigator.mediaDevices.getUserMedia({ audio: AUDIO, video: VIDEO }), cameraFailed: false };
+    } catch {
+      // Retried with the microphone alone below; its error (if any) is the one shown
+    }
+  }
+  const stream = await navigator.mediaDevices.getUserMedia({ audio: AUDIO, video: false });
+  return { stream, cameraFailed: media === 'video' };
 }
+
+// View fields for freshly opened media
+const mediaFields = ({ stream, cameraFailed }: { stream: MediaStream; cameraFailed: boolean }) => ({
+  localStream: stream,
+  cameraOff: stream.getVideoTracks().length === 0,
+  notice: cameraFailed ? 'Không mở được camera, cuộc gọi chỉ có tiếng' : null,
+});
 
 const stopStream = (stream: MediaStream | null | undefined) => stream?.getTracks().forEach((t) => t.stop());
 
@@ -199,7 +220,11 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     const session = sessionRef.current;
     const v = viewRef.current;
     if (!session || !v) return;
-    sendSignal(session.call.id, { type: 'state', micMuted: v.micMuted });
+    sendSignal(session.call.id, {
+      type: 'state',
+      micMuted: v.micMuted,
+      ...(session.call.media === 'video' ? { cameraOff: v.cameraOff } : {}),
+    });
   }, [sendSignal]);
 
   // Caller: a new negotiation (the other side joined / re-joined, or ICE failed)
@@ -236,6 +261,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         iceServers,
         localStream: stream,
         send: (data) => sendSignal(call.id, data),
+        receiveVideo: call.media === 'video',
         onRemoteStream: (remoteStream) => patchView({ remoteStream }),
         onConnectionState: (state) => {
           if (state === 'connected') {
@@ -289,8 +315,11 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         role: 'callee',
         micMuted: false,
         remoteMicMuted: false,
+        cameraOff: false,
+        remoteCameraOff: false,
         connectedAt: null,
         message: null,
+        notice: null,
         localStream: null,
         remoteStream: null,
       });
@@ -379,7 +408,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
       const data = event?.data;
       if (!session || event?.callId !== session.call.id || !data || typeof data !== 'object') return;
       if (data.type === 'state') {
-        patchView({ remoteMicMuted: !!data.micMuted });
+        patchView({ remoteMicMuted: !!data.micMuted, remoteCameraOff: !!data.cameraOff });
         return;
       }
       void session.peer.handle(data).catch(() => undefined);
@@ -444,8 +473,11 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
           role,
           micMuted: false,
           remoteMicMuted: false,
+          cameraOff: false,
+          remoteCameraOff: false,
           connectedAt: null,
           message: null,
+          notice: null,
           localStream: null,
           remoteStream: null,
         });
@@ -486,18 +518,22 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         role: 'caller',
         micMuted: false,
         remoteMicMuted: false,
+        cameraOff: false,
+        remoteCameraOff: false,
         connectedAt: null,
         message: null,
+        notice: null,
         localStream: null,
         remoteStream: null,
       });
-      let stream: MediaStream;
+      let opened: Awaited<ReturnType<typeof openMedia>>;
       try {
-        stream = await openMedia(media);
+        opened = await openMedia(media);
       } catch (err: unknown) {
         finish(mediaErrorText(err));
         return;
       }
+      const { stream } = opened;
       if (abandonedRef.current) {
         stopStream(stream);
         return;
@@ -511,7 +547,9 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         }
         // The call may have been answered (call:updated) before this response arrived
         setView((prev) =>
-          prev ? { ...prev, call, phase: call.state === 'active' ? 'connecting' : 'outgoing', localStream: stream } : prev
+          prev
+            ? { ...prev, call, phase: call.state === 'active' ? 'connecting' : 'outgoing', ...mediaFields(opened) }
+            : prev
         );
         if (call.state === 'ringing') playTone('ringback', conversationId);
         begin(call, 'caller', iceServers, stream);
@@ -530,22 +568,23 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     stopTone();
     closeNotification();
     setView({ ...current, phase: 'connecting' });
-    let stream: MediaStream;
+    let opened: Awaited<ReturnType<typeof openMedia>>;
     try {
-      stream = await openMedia(call.media);
+      opened = await openMedia(call.media);
     } catch (err: unknown) {
       // Without a microphone the call cannot be taken: decline it so the caller is told
       void callService.decline(call.id).catch(() => undefined);
       finish(mediaErrorText(err));
       return;
     }
+    const { stream } = opened;
     try {
       const res = await callService.accept(call.id);
       if (viewRef.current?.call?.id !== call.id || viewRef.current.phase === 'ended') {
         stopStream(stream);
         return;
       }
-      patchView({ call: res.call, localStream: stream });
+      patchView({ call: res.call, ...mediaFields(opened) });
       begin(res.call, 'callee', res.iceServers, stream);
     } catch (err: unknown) {
       stopStream(stream);
@@ -589,13 +628,14 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     const call = current.call;
     setView({ ...current, phase: 'connecting' });
     let iceServers = resumeRef.current;
-    let stream: MediaStream;
+    let opened: Awaited<ReturnType<typeof openMedia>>;
     try {
-      stream = await openMedia(call.media);
+      opened = await openMedia(call.media);
     } catch (err: unknown) {
       setView({ ...current, message: mediaErrorText(err) });
       return;
     }
+    const { stream } = opened;
     try {
       if (!iceServers) {
         const res = await callService.getActive();
@@ -610,7 +650,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     }
     resumeRef.current = null;
     patchView({
-      localStream: stream,
+      ...mediaFields(opened),
       phase: call.state === 'ringing' ? 'outgoing' : 'connecting',
       message: null,
     });
@@ -627,6 +667,19 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     sendState();
   }, [patchView, sendState]);
 
+  // Video call: camera off / on (black frames are sent while off; the other side shows my avatar)
+  const toggleCamera = useCallback(() => {
+    const session = sessionRef.current;
+    const current = viewRef.current;
+    if (!session || !current) return;
+    const tracks = session.stream.getVideoTracks();
+    if (tracks.length === 0) return;
+    const cameraOff = !current.cameraOff;
+    tracks.forEach((t) => (t.enabled = !cameraOff));
+    patchView({ cameraOff });
+    sendState();
+  }, [patchView, sendState]);
+
   return {
     view,
     // A call of mine is on screen (start buttons are disabled)
@@ -637,5 +690,6 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     hangUp,
     resume,
     toggleMic,
+    toggleCamera,
   };
 }

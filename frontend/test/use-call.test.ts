@@ -74,7 +74,7 @@ beforeEach(() => {
   handlers.clear();
   peers.length = 0;
   track = { stop: vi.fn(), enabled: true };
-  const stream = { getTracks: () => [track], getAudioTracks: () => [track] };
+  const stream = { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] };
   getUserMedia = vi.fn().mockResolvedValue(stream);
   Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia }, configurable: true });
   api.getActive.mockResolvedValue({ call: null });
@@ -331,5 +331,86 @@ describe('useCall: at start', () => {
     // The timer goes on from when the call was answered, not from this tab's reconnect
     act(() => peers[0].options.onConnectionState('connected'));
     expect(result.current.view?.connectedAt).toBe(Date.parse('2026-11-28T00:00:05.000Z'));
+  });
+});
+
+describe('useCall: video', () => {
+  let camera: { stop: ReturnType<typeof vi.fn>; enabled: boolean };
+  beforeEach(() => {
+    camera = { stop: vi.fn(), enabled: true };
+    getUserMedia.mockImplementation(async (c: MediaStreamConstraints) => ({
+      getTracks: () => (c.video ? [track, camera] : [track]),
+      getAudioTracks: () => [track],
+      getVideoTracks: () => (c.video ? [camera] : []),
+    }));
+    api.start.mockResolvedValue({ call: call({ media: 'video' }), iceServers: ICE });
+  });
+
+  it('opens the camera, asks to receive video; camera toggle tells the other side', async () => {
+    const { result } = render();
+    await act(() => result.current.startCall('c1', partner, 'video'));
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(getUserMedia.mock.calls[0][0].video).toMatchObject({ facingMode: 'user' });
+    expect(result.current.view).toMatchObject({ phase: 'outgoing', cameraOff: false, notice: null });
+    expect(peers[0].options).toMatchObject({ receiveVideo: true });
+
+    emit('call:peer-joined', { callId: 'call-1', role: 'callee' });
+    expect(signals()).toContainEqual({ callId: 'call-1', data: { type: 'state', micMuted: false, cameraOff: false } });
+
+    act(() => result.current.toggleCamera());
+    expect(camera.enabled).toBe(false);
+    expect(result.current.view?.cameraOff).toBe(true);
+    expect(signals()).toContainEqual({ callId: 'call-1', data: { type: 'state', micMuted: false, cameraOff: true } });
+    act(() => result.current.toggleCamera());
+    expect(camera.enabled).toBe(true);
+  });
+
+  it('no camera: the call goes on with sound only, and says so', async () => {
+    getUserMedia.mockImplementation(async (c: MediaStreamConstraints) => {
+      if (c.video) throw Object.assign(new Error('busy'), { name: 'NotReadableError' });
+      return { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] };
+    });
+    const { result } = render();
+    await act(() => result.current.startCall('c1', partner, 'video'));
+    expect(getUserMedia).toHaveBeenCalledTimes(2);
+    expect(getUserMedia.mock.calls[1][0].video).toBe(false);
+    expect(api.start).toHaveBeenCalledWith('c1', 'video');
+    expect(result.current.view).toMatchObject({
+      phase: 'outgoing',
+      cameraOff: true,
+      notice: 'Không mở được camera, cuộc gọi chỉ có tiếng',
+    });
+    // Nothing to turn on
+    const before = signals().length;
+    act(() => result.current.toggleCamera());
+    expect(result.current.view?.cameraOff).toBe(true);
+    expect(signals()).toHaveLength(before);
+  });
+
+  it('no microphone either: the call is not started', async () => {
+    getUserMedia.mockRejectedValue(Object.assign(new Error('no'), { name: 'NotAllowedError' }));
+    const { result } = render();
+    await act(() => result.current.startCall('c1', partner, 'video'));
+    expect(api.start).not.toHaveBeenCalled();
+    expect(result.current.view).toMatchObject({ phase: 'ended', message: 'Bạn chưa cho phép dùng micro' });
+  });
+
+  it("the other side's camera state is shown", async () => {
+    const { result } = render();
+    await act(() => result.current.startCall('c1', partner, 'video'));
+    emit('call:signal', { callId: 'call-1', data: { type: 'state', micMuted: false, cameraOff: true } });
+    expect(result.current.view).toMatchObject({ remoteCameraOff: true, remoteMicMuted: false });
+    emit('call:signal', { callId: 'call-1', data: { type: 'state', micMuted: true } });
+    expect(result.current.view).toMatchObject({ remoteCameraOff: false, remoteMicMuted: true });
+  });
+
+  it('accepting a video call opens the camera too', async () => {
+    api.accept.mockResolvedValue({ call: incoming({ media: 'video', state: 'active' }), iceServers: ICE });
+    const { result } = render();
+    emit('call:incoming', { call: incoming({ media: 'video' }), caller: partner });
+    await act(() => result.current.accept());
+    expect(getUserMedia.mock.calls[0][0].video).toMatchObject({ facingMode: 'user' });
+    expect(result.current.view).toMatchObject({ phase: 'connecting', cameraOff: false });
+    expect(peers[0].options).toMatchObject({ receiveVideo: true });
   });
 });

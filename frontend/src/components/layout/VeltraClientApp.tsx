@@ -272,6 +272,7 @@ export function VeltraClientApp() {
           onHangUp={call.hangUp}
           onResume={() => void call.resume()}
           onToggleMic={call.toggleMic}
+          onToggleCamera={call.toggleCamera}
         />
       )}
     </div>

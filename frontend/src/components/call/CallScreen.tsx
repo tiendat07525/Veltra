@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Phone, PhoneOff, Volume2 } from 'lucide-react';
+import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff, Volume2 } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { formatCallDuration, mediaLabel } from '@/lib/call-format';
 import type { CallView } from '@/hooks/use-call';
@@ -13,6 +13,7 @@ interface CallScreenProps {
   onHangUp: () => void;
   onResume: () => void;
   onToggleMic: () => void;
+  onToggleCamera: () => void;
 }
 
 // Seconds since `from` (local clock), updated every second
@@ -76,13 +77,37 @@ function RemoteAudio({ stream }: { stream: MediaStream | null }) {
   );
 }
 
+// A camera picture; always muted (the sound plays through RemoteAudio)
+function VideoTile({ stream, mirrored, className }: { stream: MediaStream; mirrored?: boolean; className: string }) {
+  const ref = useRef<HTMLVideoElement>(null);
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.srcObject = stream;
+    void el.play().catch(() => undefined);
+  }, [stream]);
+  return <video ref={ref} autoPlay playsInline muted className={`${className} ${mirrored ? '-scale-x-100' : ''}`} />;
+}
+
+const hasVideo = (stream: MediaStream | null): stream is MediaStream => !!stream && stream.getVideoTracks().length > 0;
+
 const roundButton = 'w-14 h-14 rounded-full flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-white';
 
 /**
- * The call on screen: incoming (accept / decline), ringing, in call (mic, hang up), the ended note,
- * or a small bar for a call carried by another tab / before a reload ("Tiếp tục ở đây").
+ * The call on screen: incoming (accept / decline), ringing, in call (mic, camera, hang up), the ended
+ * note, or a small bar for a call carried by another tab / before a reload ("Tiếp tục ở đây").
+ * Video call: the other side's picture fills the screen, mine is a small tile (my own camera fills
+ * the screen while it rings); a camera that is off shows the avatar.
  */
-export const CallScreen: React.FC<CallScreenProps> = ({ view, onAccept, onDecline, onHangUp, onResume, onToggleMic }) => {
+export const CallScreen: React.FC<CallScreenProps> = ({
+  view,
+  onAccept,
+  onDecline,
+  onHangUp,
+  onResume,
+  onToggleMic,
+  onToggleCamera,
+}) => {
   const name = view.peer.displayName || view.peer.username;
 
   if (view.phase === 'resumable') {
@@ -91,7 +116,11 @@ export const CallScreen: React.FC<CallScreenProps> = ({ view, onAccept, onDeclin
         role="status"
         className="fixed top-2 left-1/2 -translate-x-1/2 z-[60] w-[calc(100%-1rem)] max-w-md rounded-2xl bg-[#14162a] text-white shadow-lg px-4 py-3 flex items-center gap-3"
       >
-        <Phone className="w-5 h-5 shrink-0 text-green-400" aria-hidden="true" />
+        {view.media === 'video' ? (
+          <Video className="w-5 h-5 shrink-0 text-green-400" aria-hidden="true" />
+        ) : (
+          <Phone className="w-5 h-5 shrink-0 text-green-400" aria-hidden="true" />
+        )}
         <div className="min-w-0 flex-1">
           <p className="text-sm font-semibold truncate">Đang trong cuộc gọi với {name}</p>
           <p className="text-[11px] text-white/70 truncate">{view.message ?? 'Cuộc gọi đang diễn ra ở thẻ hoặc thiết bị khác'}</p>
@@ -118,6 +147,111 @@ export const CallScreen: React.FC<CallScreenProps> = ({ view, onAccept, onDeclin
 
   const status = statusText(view);
   const inCall = view.phase === 'connected' || view.phase === 'connecting' || view.phase === 'reconnecting';
+  const isVideo = view.media === 'video';
+  const AcceptIcon = isVideo ? Video : Phone;
+  const statusLine =
+    view.phase === 'connected' && view.connectedAt ? <CallTimer from={view.connectedAt} /> : status;
+  const remoteMicNote = inCall && view.remoteMicMuted && (
+    <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-white/80">
+      <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
+      {name} đã tắt micro
+    </p>
+  );
+  const hangUpLabel = view.phase === 'outgoing' || view.phase === 'preparing' ? 'Hủy cuộc gọi' : 'Kết thúc cuộc gọi';
+
+  const controls = (
+    <div className="flex items-center gap-6 sm:gap-8">
+      <button
+        type="button"
+        onClick={onToggleMic}
+        disabled={!inCall && view.phase !== 'outgoing'}
+        className={`${roundButton} ${view.micMuted ? 'bg-white text-[#0f1020]' : 'bg-white/15 hover:bg-white/25'} disabled:opacity-40`}
+        aria-label={view.micMuted ? 'Bật micro' : 'Tắt micro'}
+        aria-pressed={view.micMuted}
+        title={view.micMuted ? 'Bật micro' : 'Tắt micro'}
+      >
+        {view.micMuted ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
+      </button>
+      {isVideo && (
+        <button
+          type="button"
+          onClick={onToggleCamera}
+          disabled={(!inCall && view.phase !== 'outgoing') || !hasVideo(view.localStream)}
+          className={`${roundButton} ${view.cameraOff ? 'bg-white text-[#0f1020]' : 'bg-white/15 hover:bg-white/25'} disabled:opacity-40`}
+          aria-label={view.cameraOff ? 'Bật camera' : 'Tắt camera'}
+          aria-pressed={view.cameraOff}
+          title={view.cameraOff ? 'Bật camera' : 'Tắt camera'}
+        >
+          {view.cameraOff ? <VideoOff className="w-6 h-6" /> : <Video className="w-6 h-6" />}
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={onHangUp}
+        className={`${roundButton} bg-red-600 hover:bg-red-500`}
+        aria-label={hangUpLabel}
+        title={hangUpLabel}
+      >
+        <PhoneOff className="w-6 h-6" />
+      </button>
+    </div>
+  );
+
+  // Video call under way (ringing included): pictures fill the screen
+  if (isVideo && view.phase !== 'incoming' && view.phase !== 'ended') {
+    const remoteShown = inCall && hasVideo(view.remoteStream) && !view.remoteCameraOff;
+    const localShown = hasVideo(view.localStream) && !view.cameraOff;
+    // Before the other side's picture: my own camera fills the screen
+    const localFull = !inCall && localShown;
+    return (
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label={`${mediaLabel(view.media)} với ${name}`}
+        className="fixed inset-0 z-[60] bg-[#0f1020] text-white select-none overflow-hidden"
+      >
+        {remoteShown && <VideoTile stream={view.remoteStream!} className="absolute inset-0 w-full h-full object-cover" />}
+        {localFull && (
+          <VideoTile stream={view.localStream!} mirrored className="absolute inset-0 w-full h-full object-cover opacity-60" />
+        )}
+
+        <div className="absolute inset-x-0 top-0 bg-gradient-to-b from-black/70 to-transparent px-6 pt-8 pb-10 flex flex-col items-center text-center">
+          {!remoteShown && (
+            <div className={`mb-4 ${view.phase === 'outgoing' ? 'animate-pulse' : ''}`}>
+              <UserAvatar src={view.peer.avatarUrl ?? undefined} name={name} size="xl" />
+            </div>
+          )}
+          <h2 className="text-xl font-bold truncate max-w-full drop-shadow">{name}</h2>
+          <p className="mt-1 text-sm text-white/85 min-h-5 drop-shadow" aria-live="polite">
+            {statusLine}
+          </p>
+          {inCall && view.remoteCameraOff && (
+            <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-white/80">
+              <VideoOff className="w-3.5 h-3.5" aria-hidden="true" />
+              {name} đã tắt camera
+            </p>
+          )}
+          {remoteMicNote}
+          {view.notice && <p className="mt-2 text-xs text-amber-300">{view.notice}</p>}
+          <RemoteAudio stream={view.remoteStream} />
+        </div>
+
+        {!localFull && (
+          <div className="absolute right-3 bottom-32 w-28 h-40 sm:w-40 sm:h-56 rounded-xl overflow-hidden bg-[#14162a] ring-1 ring-white/20 shadow-lg flex items-center justify-center">
+            {localShown ? (
+              <VideoTile stream={view.localStream!} mirrored className="w-full h-full object-cover" />
+            ) : (
+              <VideoOff className="w-6 h-6 text-white/60" aria-label="Camera của bạn đang tắt" />
+            )}
+          </div>
+        )}
+
+        <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/70 to-transparent pt-10 pb-10 flex justify-center">
+          {controls}
+        </div>
+      </div>
+    );
+  }
 
   return (
     <div
@@ -132,14 +266,9 @@ export const CallScreen: React.FC<CallScreenProps> = ({ view, onAccept, onDeclin
         </div>
         <h2 className="mt-5 text-xl font-bold truncate max-w-full">{name}</h2>
         <p className="mt-1 text-sm text-white/75 min-h-5" aria-live="polite">
-          {view.phase === 'connected' && view.connectedAt ? <CallTimer from={view.connectedAt} /> : status}
+          {statusLine}
         </p>
-        {inCall && view.remoteMicMuted && (
-          <p className="mt-2 inline-flex items-center gap-1.5 text-xs text-white/70">
-            <MicOff className="w-3.5 h-3.5" aria-hidden="true" />
-            {name} đã tắt micro
-          </p>
-        )}
+        {remoteMicNote}
         <RemoteAudio stream={view.remoteStream} />
       </div>
 
@@ -153,7 +282,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({ view, onAccept, onDeclin
           </div>
           <div className="flex flex-col items-center gap-2">
             <button type="button" onClick={onAccept} className={`${roundButton} bg-green-600 hover:bg-green-500`} aria-label="Trả lời">
-              <Phone className="w-6 h-6" />
+              <AcceptIcon className="w-6 h-6" />
             </button>
             <span className="text-xs text-white/80">Trả lời</span>
           </div>
@@ -167,28 +296,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({ view, onAccept, onDeclin
           Đóng
         </button>
       ) : (
-        <div className="flex items-center gap-8">
-          <button
-            type="button"
-            onClick={onToggleMic}
-            disabled={!inCall && view.phase !== 'outgoing'}
-            className={`${roundButton} ${view.micMuted ? 'bg-white text-[#0f1020]' : 'bg-white/15 hover:bg-white/25'} disabled:opacity-40`}
-            aria-label={view.micMuted ? 'Bật micro' : 'Tắt micro'}
-            aria-pressed={view.micMuted}
-            title={view.micMuted ? 'Bật micro' : 'Tắt micro'}
-          >
-            {view.micMuted ? <MicOff className="w-6 h-6" /> : <Mic className="w-6 h-6" />}
-          </button>
-          <button
-            type="button"
-            onClick={onHangUp}
-            className={`${roundButton} bg-red-600 hover:bg-red-500`}
-            aria-label={view.phase === 'outgoing' || view.phase === 'preparing' ? 'Hủy cuộc gọi' : 'Kết thúc cuộc gọi'}
-            title={view.phase === 'outgoing' || view.phase === 'preparing' ? 'Hủy cuộc gọi' : 'Kết thúc cuộc gọi'}
-          >
-            <PhoneOff className="w-6 h-6" />
-          </button>
-        </div>
+        controls
       )}
     </div>
   );

@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { ArrowLeft, Bell, BellOff, Info, Phone } from 'lucide-react';
+import { ArrowLeft, Bell, BellOff, Info, Phone, Video } from 'lucide-react';
 import type { CallMedia } from '@/types/call';
 import { Conversation, ConversationParticipant } from '@/types/conversation';
 import { UserAvatar } from '@/components/ui/UserAvatar';
@@ -84,6 +84,18 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
           aria-label="Gọi thoại"
         >
           <Phone className="w-5 h-5" />
+        </button>
+      )}
+      {conversation.type === 'direct' && onStartCall && (
+        <button
+          type="button"
+          onClick={() => onStartCall('video')}
+          disabled={callDisabled}
+          className="p-2.5 rounded-xl text-fg-muted hover:text-accent hover:bg-accent-soft transition-colors disabled:opacity-40 disabled:pointer-events-none"
+          title="Gọi video"
+          aria-label="Gọi video"
+        >
+          <Video className="w-5 h-5" />
         </button>
       )}
 
