@@ -137,8 +137,8 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
   const notificationRef = useRef<Notification | null>(null);
   // An active call found at start (reload / other tab) with its ICE servers
   const resumeRef = useRef<CallIceServer[] | null>(null);
-  // Hang-up pressed while POST /call is still on the way
-  const abandonedRef = useRef(false);
+  // Invalidates pending media and API requests when a call ends or the hook unmounts.
+  const operationRef = useRef(0);
   const latest = useRef({ currentUserId, settings, mutedConversationIds });
   useEffect(() => {
     latest.current = { currentUserId, settings, mutedConversationIds };
@@ -179,6 +179,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
   }, []);
 
   const teardown = useCallback(() => {
+    operationRef.current += 1;
     const session = sessionRef.current;
     sessionRef.current = null;
     if (session) {
@@ -508,7 +509,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
       const current = viewRef.current;
       if (sessionRef.current || (current && current.phase !== 'ended')) return;
       clearEndTimer();
-      abandonedRef.current = false;
+      const operation = ++operationRef.current;
       setView({
         phase: 'preparing',
         call: null,
@@ -530,19 +531,19 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
       try {
         opened = await openMedia(media);
       } catch (err: unknown) {
-        finish(mediaErrorText(err));
+        if (operation === operationRef.current) finish(mediaErrorText(err));
         return;
       }
       const { stream } = opened;
-      if (abandonedRef.current) {
+      if (operation !== operationRef.current) {
         stopStream(stream);
         return;
       }
       try {
         const { call, iceServers } = await callService.start(conversationId, media);
-        if (abandonedRef.current) {
+        if (operation !== operationRef.current) {
           stopStream(stream);
-          void callService.end(call.id).catch(() => undefined);
+          void callService.end(call.id).catch((err: unknown) => console.error('Không thể hủy cuộc gọi', err));
           return;
         }
         // The call may have been answered (call:updated) before this response arrived
@@ -555,7 +556,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         begin(call, 'caller', iceServers, stream);
       } catch (err: unknown) {
         stopStream(stream);
-        if (!abandonedRef.current) finish(apiErrorText(err, 'Không thể bắt đầu cuộc gọi'));
+        if (operation === operationRef.current) finish(apiErrorText(err, 'Không thể bắt đầu cuộc gọi'));
       }
     },
     [begin, finish, playTone, setView]
@@ -565,6 +566,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     const current = viewRef.current;
     if (!current?.call || current.phase !== 'incoming') return;
     const call = current.call;
+    const operation = ++operationRef.current;
     stopTone();
     closeNotification();
     setView({ ...current, phase: 'connecting' });
@@ -572,23 +574,29 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     try {
       opened = await openMedia(call.media);
     } catch (err: unknown) {
+      if (operation !== operationRef.current) return;
       // Without a microphone the call cannot be taken: decline it so the caller is told
       void callService.decline(call.id).catch(() => undefined);
       finish(mediaErrorText(err));
       return;
     }
     const { stream } = opened;
+    if (operation !== operationRef.current) {
+      stopStream(stream);
+      return;
+    }
     try {
       const res = await callService.accept(call.id);
-      if (viewRef.current?.call?.id !== call.id || viewRef.current.phase === 'ended') {
+      if (operation !== operationRef.current) {
         stopStream(stream);
+        void callService.end(call.id).catch((err: unknown) => console.error('Không thể kết thúc cuộc gọi', err));
         return;
       }
       patchView({ call: res.call, ...mediaFields(opened) });
       begin(res.call, 'callee', res.iceServers, stream);
     } catch (err: unknown) {
       stopStream(stream);
-      finish(apiErrorText(err, 'Không thể trả lời cuộc gọi'));
+      if (operation === operationRef.current) finish(apiErrorText(err, 'Không thể trả lời cuộc gọi'));
     }
   }, [begin, closeNotification, finish, patchView, setView, stopTone]);
 
@@ -613,7 +621,6 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
       return;
     }
     if (current.phase === 'preparing' && !current.call) {
-      abandonedRef.current = true;
       finish('Đã hủy cuộc gọi');
       return;
     }
@@ -626,16 +633,21 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     const current = viewRef.current;
     if (!current?.call || current.phase !== 'resumable') return;
     const call = current.call;
+    const operation = ++operationRef.current;
     setView({ ...current, phase: 'connecting' });
     let iceServers = resumeRef.current;
     let opened: Awaited<ReturnType<typeof openMedia>>;
     try {
       opened = await openMedia(call.media);
     } catch (err: unknown) {
-      setView({ ...current, message: mediaErrorText(err) });
+      if (operation === operationRef.current) setView({ ...current, message: mediaErrorText(err) });
       return;
     }
     const { stream } = opened;
+    if (operation !== operationRef.current) {
+      stopStream(stream);
+      return;
+    }
     try {
       if (!iceServers) {
         const res = await callService.getActive();
@@ -645,7 +657,11 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
       if (!iceServers) throw new Error('no ice');
     } catch {
       stopStream(stream);
-      setView({ ...current, message: 'Không thể kết nối lại, hãy thử lại' });
+      if (operation === operationRef.current) setView({ ...current, message: 'Không thể kết nối lại, hãy thử lại' });
+      return;
+    }
+    if (operation !== operationRef.current) {
+      stopStream(stream);
       return;
     }
     resumeRef.current = null;

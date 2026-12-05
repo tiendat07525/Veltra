@@ -157,6 +157,25 @@ describe('useCall: outgoing', () => {
     expect(joins()).toEqual([]);
   });
 
+  it('does not resurrect a canceled call when a new call starts before its response', async () => {
+    let answer!: (v: unknown) => void;
+    api.start.mockReturnValueOnce(new Promise((r) => (answer = r)))
+      .mockResolvedValueOnce({ call: call({ id: 'call-2' }), iceServers: ICE });
+    const { result } = render();
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.startCall('c1', partner, 'video'); });
+    await waitFor(() => expect(api.start).toHaveBeenCalledTimes(1));
+    act(() => result.current.hangUp());
+    await act(() => result.current.startCall('c2', partner, 'video'));
+    await act(async () => {
+      answer({ call: call(), iceServers: ICE });
+      await pending;
+    });
+    expect(api.end).toHaveBeenCalledWith('call-1');
+    expect(result.current.view?.call?.id).toBe('call-2');
+    expect(peers).toHaveLength(1);
+  });
+
   it('cancel while ringing: POST end, the screen says so', async () => {
     api.start.mockResolvedValue({ call: call(), iceServers: ICE });
     const { result } = render();
@@ -246,6 +265,43 @@ describe('useCall: incoming', () => {
     expect(api.decline).toHaveBeenCalledWith('call-1');
     expect(result.current.view).toMatchObject({ phase: 'ended', message: 'Không tìm thấy micro' });
   });
+
+  it('releases media and does not accept if the call ends while permission is pending', async () => {
+    let grant!: (stream: unknown) => void;
+    getUserMedia.mockReturnValueOnce(new Promise((resolve) => (grant = resolve)));
+    const { result } = render();
+    emit('call:incoming', { call: incoming({ media: 'video' }), caller: partner });
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.accept(); });
+    emit('call:updated', { call: incoming({ media: 'video', state: 'ended' }), reason: 'canceled' });
+    await act(async () => {
+      grant({ getTracks: () => [track], getVideoTracks: () => [] });
+      await pending;
+    });
+    expect(track.stop).toHaveBeenCalled();
+    expect(api.accept).not.toHaveBeenCalled();
+    expect(peers).toHaveLength(0);
+    expect(result.current.view?.phase).toBe('ended');
+  });
+
+  it('ends a call accepted after hang up instead of starting a peer', async () => {
+    let answer!: (response: unknown) => void;
+    api.accept.mockReturnValueOnce(new Promise((resolve) => (answer = resolve)));
+    const { result } = render();
+    emit('call:incoming', { call: incoming({ media: 'video' }), caller: partner });
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.accept(); });
+    await waitFor(() => expect(api.accept).toHaveBeenCalled());
+    act(() => result.current.hangUp());
+    await act(async () => {
+      answer({ call: incoming({ media: 'video', state: 'active' }), iceServers: ICE });
+      await pending;
+    });
+    expect(track.stop).toHaveBeenCalled();
+    expect(api.end).toHaveBeenCalledWith('call-1');
+    expect(peers).toHaveLength(0);
+    expect(result.current.view?.phase).toBe('ended');
+  });
 });
 
 describe('useCall: staying in the call', () => {
@@ -331,6 +387,24 @@ describe('useCall: at start', () => {
     // The timer goes on from when the call was answered, not from this tab's reconnect
     act(() => peers[0].options.onConnectionState('connected'));
     expect(result.current.view?.connectedAt).toBe(Date.parse('2026-11-28T00:00:05.000Z'));
+  });
+
+  it('does not resume after hanging up while media permission is pending', async () => {
+    api.getActive.mockResolvedValue({ call: call({ state: 'active', media: 'video' }), peer: partner, iceServers: ICE });
+    let grant!: (stream: unknown) => void;
+    getUserMedia.mockReturnValueOnce(new Promise((resolve) => (grant = resolve)));
+    const { result } = render();
+    await waitFor(() => expect(result.current.view?.phase).toBe('resumable'));
+    let pending!: Promise<void>;
+    act(() => { pending = result.current.resume(); });
+    act(() => result.current.hangUp());
+    await act(async () => {
+      grant({ getTracks: () => [track], getVideoTracks: () => [] });
+      await pending;
+    });
+    expect(track.stop).toHaveBeenCalled();
+    expect(peers).toHaveLength(0);
+    expect(result.current.view?.phase).toBe('ended');
   });
 });
 

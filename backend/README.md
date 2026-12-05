@@ -96,3 +96,37 @@ Nest is an MIT-licensed open source project. It can grow thanks to the sponsors 
 ## License
 
 Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
+
+## Cuộc gọi thoại và video 1-1
+
+Veltra đã có cuộc gọi WebRTC cho hai người là bạn bè trong cuộc trò chuyện
+trực tiếp. Redis lưu trạng thái cuộc gọi, Socket.IO truyền tín hiệu và media
+được chuyển tiếp qua Cloudflare TURN; cuộc gọi nhóm chưa được hỗ trợ.
+
+Để bật cuộc gọi, cấu hình các biến sau trong `backend/.env` (không đưa khóa
+hoặc token vào mã nguồn):
+
+```dotenv
+MONGODB_URL=<mongodb-connection-string>
+REDIS_URL=redis://localhost:6379
+JWT_SECRET=<jwt-secret>
+CLOUDFLARE_TURN_KEY_ID=<turn-key-id>
+CLOUDFLARE_TURN_API_TOKEN=<turn-api-token>
+FRONTEND_URL=<frontend-origin>
+```
+
+Tạo TURN key và API token có quyền tạo thông tin xác thực TURN trong
+Cloudflare Realtime. Backend phải truy cập được API Cloudflare; nếu thiếu cấu
+hình hoặc API không khả dụng, yêu cầu gọi sẽ trả lỗi 503. Thông tin TURN cấp
+cho trình duyệt có thời hạn 2 giờ; hiện chưa có cơ chế làm mới trong cuộc gọi.
+
+Ở frontend, cấu hình `NEXT_PUBLIC_API_URL` theo `frontend/.env.example`;
+đảm bảo proxy cho phép Socket.IO/WebSocket. Chạy backend và frontend sau khi
+MongoDB và Redis đã sẵn sàng. Truy cập frontend qua HTTPS hoặc `localhost`:
+trình duyệt không cấp quyền camera/micro trên HTTP thông thường.
+
+Kiểm tra bằng hai tài khoản đã kết bạn trên hai trình duyệt hoặc thiết bị:
+mở cuộc trò chuyện trực tiếp, chọn **Gọi video**, cho phép camera và micro ở
+cả hai phía, rồi trả lời. Có thể tắt/bật camera hoặc micro và kết thúc cuộc gọi.
+Nếu camera không mở được, cuộc gọi tiếp tục chỉ có tiếng và hiển thị thông báo.
+Các mạng phải cho phép kết nối tới máy chủ TURN của Cloudflare.
