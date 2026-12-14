@@ -6,8 +6,6 @@ export const RING_TIMEOUT_MS = 45_000;
 export const REJOIN_GRACE_MS = 30_000;
 // Redis keys of a call (call:{id}, call:user:{id}); call:join (sent every 30 s by the client) renews it
 export const CALL_KEY_TTL_S = 90;
-// Lifetime of the TURN credentials handed to the client (Cloudflare allows up to 48 h)
-export const TURN_CREDENTIAL_TTL_S = 7_200;
 export const TURN_REQUEST_TIMEOUT_MS = 5_000;
 
 // call:signal: one JSON payload at most this long, at most SIGNAL_LIMIT per socket per window
