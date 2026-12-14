@@ -35,8 +35,8 @@ describe('TurnService', () => {
   const config = (values: Record<string, string>) =>
     ({ get: (key: string) => values[key] }) as any;
   const configured = config({
-    CLOUDFLARE_TURN_KEY_ID: ' key-1 ',
-    CLOUDFLARE_TURN_API_TOKEN: 'secret',
+    METERED_DOMAIN: ' https://veltra.metered.live/ ',
+    METERED_API_KEY: 'se cret',
   });
   afterEach(() => jest.restoreAllMocks());
 
@@ -73,49 +73,43 @@ describe('TurnService', () => {
     expect(TurnService.parse(null)).toEqual([]);
   });
 
-  it('without key id / token: 503 and no request', async () => {
+  it('without domain / api key: 503 and no request', async () => {
     const fetchSpy = jest.spyOn(global, 'fetch');
     await expect(
-      new TurnService(config({ CLOUDFLARE_TURN_KEY_ID: 'k' })).iceServers(),
+      new TurnService(
+        config({ METERED_DOMAIN: 'veltra.metered.live' }),
+      ).iceServers(),
     ).rejects.toBeInstanceOf(ServiceUnavailableException);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it('asks Cloudflare with the token and a TTL, returns the parsed servers', async () => {
-    const fetchSpy = jest
-      .spyOn(global, 'fetch')
-      .mockResolvedValue(
-        new Response(
-          JSON.stringify({ iceServers: [{ urls: ['turn:t:3478'] }] }),
-          { status: 201 },
-        ),
-      );
+  it('asks Metered with the encoded api key, returns the parsed servers', async () => {
+    const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValue(
+      new Response(JSON.stringify([{ urls: 'turn:t:3478' }]), {
+        status: 200,
+      }),
+    );
     const servers = await new TurnService(configured).iceServers();
     expect(servers).toEqual([{ urls: ['turn:t:3478'] }]);
-    const [url, init] = fetchSpy.mock.calls[0] as [string, RequestInit];
+    const [url] = fetchSpy.mock.calls[0] as [string, RequestInit];
     expect(url).toBe(
-      'https://rtc.live.cloudflare.com/v1/turn/keys/key-1/credentials/generate-ice-servers',
+      'https://veltra.metered.live/api/v1/turn/credentials?apiKey=se%20cret',
     );
-    expect((init.headers as Record<string, string>).authorization).toBe(
-      'Bearer secret',
-    );
-    expect(JSON.parse(init.body as string)).toEqual({ ttl: 7200 });
   });
 
   it('an HTTP error, a network error or an empty list is 503', async () => {
     const service = new TurnService(configured);
-    jest
+    const fetchSpy = jest
       .spyOn(global, 'fetch')
       .mockResolvedValueOnce(new Response('no', { status: 401 }))
       .mockRejectedValueOnce(new Error('timeout'))
-      .mockResolvedValueOnce(
-        new Response(JSON.stringify({ iceServers: [] }), { status: 201 }),
-      );
+      .mockResolvedValueOnce(new Response(JSON.stringify([]), { status: 200 }));
     for (let i = 0; i < 3; i++) {
       await expect(service.iceServers()).rejects.toBeInstanceOf(
         ServiceUnavailableException,
       );
     }
+    expect(fetchSpy).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -198,7 +192,8 @@ describe('CallService', () => {
     calleeId: callee,
     media: 'audio',
     state: 'ringing',
-    createdAt: new Date().toISOString(),
+    // Fixed: ringing() is called twice per assertion, a clock tick between them broke equality
+    createdAt: '2026-12-01T10:00:00.000Z',
     ...over,
   });
   const dto = { conversationId, media: 'audio' } as StartCallDto;
@@ -348,7 +343,9 @@ describe('CallService', () => {
     it('unanswered after the ring timeout: finished as missed (only while still ringing)', async () => {
       jest.useFakeTimers();
       const { call } = await service.start(caller, dto);
-      callState.finish.mockResolvedValueOnce(ringing({ id: call.id }));
+      callState.finish.mockResolvedValueOnce(
+        ringing({ id: call.id, createdAt: call.createdAt }),
+      );
       jest.advanceTimersByTime(RING_TIMEOUT_MS);
       await jest.runOnlyPendingTimersAsync();
       expect(callState.finish).toHaveBeenCalledWith(
