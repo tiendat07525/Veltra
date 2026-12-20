@@ -13,7 +13,7 @@ describe('getSocketClientIp', () => {
   it('should handle X-Forwarded-For given as an array', () => {
     expect(
       getSocketClientIp(
-        { 'x-forwarded-for': ['10.0.0.9', '198.51.100.4 '] as any },
+        { 'x-forwarded-for': ['10.0.0.9', '198.51.100.4 '] },
         '127.0.0.1',
       ),
     ).toBe('198.51.100.4');

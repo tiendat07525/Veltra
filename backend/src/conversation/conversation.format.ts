@@ -40,7 +40,7 @@ export const formatConversation = (conversation: ConversationDocument) => {
   const object = conversation.toObject();
 
   const participants = (conversation.participants || []).map((participant) =>
-    formatParticipant(participant as unknown as PopulatedParticipant),
+    formatParticipant(participant),
   );
 
   return {
