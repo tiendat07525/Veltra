@@ -136,9 +136,7 @@ describe('AttachmentService.sign', () => {
       overwrite: 'false',
       allowed_formats: 'jpg,jpeg,png,webp,gif',
     });
-    expect(signature).toBe(
-      cloudinary.utils.api_sign_request(signed as any, SECRET),
-    );
+    expect(signature).toBe(cloudinary.utils.api_sign_request(signed, SECRET));
     // two signatures never share an id
     const other = await sign(service);
     expect(other.fields.public_id).not.toBe(signed.public_id);
