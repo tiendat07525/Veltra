@@ -3,9 +3,10 @@ import { Bell, Moon, Sun, Monitor, MessageSquare, Lock, Smartphone, Volume2, Use
 import { useSettings } from '@/hooks/use-settings';
 import type { BrowserNotificationPermission } from '@/hooks/use-browser-notifications';
 import { authService } from '@/services/api/auth.service';
-import { CurrentSession, UserSettingsPatch } from '@/types/settings';
+import { CurrentSession, RINGTONES, RINGTONE_LABELS, Ringtone, UserSettingsPatch } from '@/types/settings';
 import { formatDate, formatTime } from '@/lib/utils';
 import { playNotificationSound } from '@/lib/notification-sound';
+import { previewRingtone } from '@/lib/call-tones';
 import { ChangePasswordForm } from './ChangePasswordForm';
 import { TwoFactorSection } from './TwoFactorSection';
 import { TwoFactorStatus } from '@/types/auth';
@@ -61,7 +62,7 @@ function describeUserAgent(ua: string | null): string {
 
 const formatDateTime = (iso: string) => `${formatDate(iso)} · ${formatTime(iso)}`;
 
-type SettingKey = 'browser' | 'sound' | 'doNotDisturb' | 'enterToSend';
+type SettingKey = 'browser' | 'sound' | 'doNotDisturb' | 'ringtone' | 'enterToSend';
 
 interface ToggleRowProps {
   title: string;
@@ -279,6 +280,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     Nghe thử
                   </button>
                 </ToggleRow>
+
+                <div className="py-4 space-y-2">
+                  <label htmlFor="ringtone" className="block">
+                    <h4 className="text-xs font-semibold text-fg">Nhạc chuông cuộc gọi đến</h4>
+                    <p className="text-[11px] text-fg-muted">
+                      Không phát khi tắt âm thanh, bật Không làm phiền hoặc hội thoại đã tắt thông báo
+                    </p>
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <select
+                      id="ringtone"
+                      value={settings.notifications.ringtone}
+                      disabled={!loaded}
+                      onChange={(e) => {
+                        const ringtone = e.target.value as Ringtone;
+                        previewRingtone(ringtone);
+                        save('ringtone', { notifications: { ringtone } });
+                      }}
+                      className="min-h-9 px-3 rounded-xl bg-surface-2 border border-line text-fg text-xs font-semibold disabled:opacity-50 disabled:cursor-not-allowed"
+                    >
+                      {RINGTONES.map((ringtone) => (
+                        <option key={ringtone} value={ringtone}>
+                          {RINGTONE_LABELS[ringtone]}
+                        </option>
+                      ))}
+                    </select>
+                    <button
+                      type="button"
+                      onClick={() => previewRingtone(settings.notifications.ringtone)}
+                      className="flex items-center gap-1.5 min-h-9 px-3 rounded-xl bg-surface-2 hover:bg-line text-fg text-[11px] font-semibold"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      Nghe thử
+                    </button>
+                  </div>
+                  <InlineError
+                    message={toggleErrorProps('ringtone').error}
+                    onDismiss={toggleErrorProps('ringtone').onDismissError}
+                  />
+                </div>
 
                 <ToggleRow
                   title="Không làm phiền"

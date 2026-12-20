@@ -1,10 +1,13 @@
 import {
   IsBoolean,
+  IsIn,
   IsObject,
   IsOptional,
   ValidateNested,
 } from 'class-validator';
 import { Type } from 'class-transformer';
+import { RINGTONES } from '../../users/schemas/user.schema';
+import type { Ringtone } from '../../users/schemas/user.schema';
 
 export class NotificationSettingsDto {
   @IsOptional()
@@ -18,6 +21,10 @@ export class NotificationSettingsDto {
   @IsOptional()
   @IsBoolean()
   doNotDisturb?: boolean;
+
+  @IsOptional()
+  @IsIn(RINGTONES)
+  ringtone?: Ringtone;
 }
 
 export class ChatSettingsDto {

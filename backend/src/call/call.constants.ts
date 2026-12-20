@@ -6,6 +6,15 @@ export const RING_TIMEOUT_MS = 45_000;
 export const REJOIN_GRACE_MS = 30_000;
 // Redis keys of a call (call:{id}, call:user:{id}); call:join (sent every 30 s by the client) renews it
 export const CALL_KEY_TTL_S = 90;
+// No call:join from a party for this long (3 heartbeats of 25 s) → that party is gone, even if
+// no instance saw its socket disconnect (the instance died). Below CALL_KEY_TTL_S minus a sweep.
+export const PARTY_LEASE_MS = 75_000;
+// Deadlines (ring, rejoin grace, lease) are also kept in Redis (ZSET call:deadlines), so any
+// instance, or this one after a restart, ends the call when the local timer is gone.
+export const SWEEP_INTERVAL_MS = 5_000;
+// A deadline is swept only this long after it is due: the local timer normally acts first
+export const SWEEP_SLACK_MS = 2_000;
+export const SWEEP_BATCH = 50;
 export const TURN_REQUEST_TIMEOUT_MS = 5_000;
 
 // call:signal: one JSON payload at most this long, at most SIGNAL_LIMIT per socket per window

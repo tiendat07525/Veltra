@@ -201,7 +201,7 @@ describe('useCall: incoming', () => {
     const { result } = render();
     emit('call:incoming', { call: incoming(), caller: partner });
     expect(result.current.view).toMatchObject({ phase: 'incoming', role: 'callee' });
-    expect(startCallTone).toHaveBeenCalledWith('ring');
+    expect(startCallTone).toHaveBeenCalledWith('ring', 'default');
 
     await act(() => result.current.accept());
     expect(api.accept).toHaveBeenCalledWith('call-1');
@@ -216,6 +216,12 @@ describe('useCall: incoming', () => {
     // Signals of another call are ignored
     emit('call:signal', { callId: 'other', data: { type: 'offer', sid: 'x', sdp: 'o' } });
     expect(peers[0].handle).toHaveBeenCalledTimes(1);
+  });
+
+  it('rings with the chosen ringtone', () => {
+    render({ ...DEFAULT_SETTINGS, notifications: { ...DEFAULT_SETTINGS.notifications, ringtone: 'marimba' } });
+    emit('call:incoming', { call: incoming(), caller: partner });
+    expect(startCallTone).toHaveBeenCalledWith('ring', 'marimba');
   });
 
   it('no ringtone with Do Not Disturb or a muted conversation', () => {

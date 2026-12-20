@@ -101,7 +101,7 @@ Nest is [MIT licensed](https://github.com/nestjs/nest/blob/master/LICENSE).
 
 Veltra đã có cuộc gọi WebRTC cho hai người là bạn bè trong cuộc trò chuyện
 trực tiếp. Redis lưu trạng thái cuộc gọi, Socket.IO truyền tín hiệu và media
-được chuyển tiếp qua Cloudflare TURN; cuộc gọi nhóm chưa được hỗ trợ.
+được chuyển tiếp qua TURN của Metered; cuộc gọi nhóm chưa được hỗ trợ.
 
 Để bật cuộc gọi, cấu hình các biến sau trong `backend/.env` (không đưa khóa
 hoặc token vào mã nguồn):
@@ -110,15 +110,21 @@ hoặc token vào mã nguồn):
 MONGODB_URL=<mongodb-connection-string>
 REDIS_URL=redis://localhost:6379
 JWT_SECRET=<jwt-secret>
-CLOUDFLARE_TURN_KEY_ID=<turn-key-id>
-CLOUDFLARE_TURN_API_TOKEN=<turn-api-token>
+METERED_DOMAIN=<app>.metered.live
+METERED_API_KEY=<metered-api-key>
 FRONTEND_URL=<frontend-origin>
 ```
 
-Tạo TURN key và API token có quyền tạo thông tin xác thực TURN trong
-Cloudflare Realtime. Backend phải truy cập được API Cloudflare; nếu thiếu cấu
-hình hoặc API không khả dụng, yêu cầu gọi sẽ trả lỗi 503. Thông tin TURN cấp
-cho trình duyệt có thời hạn 2 giờ; hiện chưa có cơ chế làm mới trong cuộc gọi.
+Lấy domain ứng dụng và API key trong trang quản lý Metered (TURN Server).
+Backend gọi `https://<METERED_DOMAIN>/api/v1/turn/credentials?apiKey=…` mỗi
+lần một bên vào cuộc gọi (timeout 5 giây); API key không bao giờ gửi xuống
+trình duyệt. Nếu thiếu cấu hình hoặc Metered không phản hồi, yêu cầu gọi trả
+lỗi 503. Hiện chưa có cơ chế làm mới thông tin TURN trong lúc đang gọi.
+
+Hẹn giờ cuộc gọi (đổ chuông 45 giây, chờ vào lại 30 giây) được lưu cả trong
+Redis (`call:deadlines`), nên khi backend khởi động lại hoặc một instance bị
+tắt, instance còn lại vẫn kết thúc cuộc gọi và lưu bản ghi. Một bên không gửi
+`call:join` trong 75 giây được coi là đã rời cuộc gọi.
 
 Ở frontend, cấu hình `NEXT_PUBLIC_API_URL` theo `frontend/.env.example`;
 đảm bảo proxy cho phép Socket.IO/WebSocket. Chạy backend và frontend sau khi
@@ -129,4 +135,6 @@ Kiểm tra bằng hai tài khoản đã kết bạn trên hai trình duyệt ho�
 mở cuộc trò chuyện trực tiếp, chọn **Gọi video**, cho phép camera và micro ở
 cả hai phía, rồi trả lời. Có thể tắt/bật camera hoặc micro và kết thúc cuộc gọi.
 Nếu camera không mở được, cuộc gọi tiếp tục chỉ có tiếng và hiển thị thông báo.
-Các mạng phải cho phép kết nối tới máy chủ TURN của Cloudflare.
+Người dùng chọn nhạc chuông cuộc gọi đến trong **Cài đặt → Thông báo**
+(lưu trên server, đồng bộ mọi thiết bị).
+Các mạng phải cho phép kết nối tới máy chủ TURN của Metered.

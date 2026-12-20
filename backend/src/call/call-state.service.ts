@@ -40,6 +40,8 @@ export type JoinResult =
     };
 
 const callKey = (callId: string) => `call:${callId}`;
+// ZSET of call deadlines (call-deadlines.ts), scored by the due time in ms
+export const DEADLINES_KEY = 'call:deadlines';
 const lockKey = (userId: string) => `call:user:${userId}`;
 
 // KEYS: lock caller, lock callee, call. ARGV: callId, ttl, field/value pairs.
@@ -110,6 +112,14 @@ end
 return h
 `;
 
+// KEYS: deadlines. ARGV: cutoff (ms), max count. Removes and returns [member, score, ...] of the
+// deadlines due by the cutoff: of several instances sweeping at once, each deadline goes to one.
+const CLAIM = `
+local due = redis.call('ZRANGEBYSCORE', KEYS[1], '-inf', ARGV[1], 'WITHSCORES', 'LIMIT', 0, tonumber(ARGV[2]))
+for i = 1, #due, 2 do redis.call('ZREM', KEYS[1], due[i]) end
+return due
+`;
+
 const toCall = (fields: Record<string, string>): StoredCall | null =>
   fields && fields.id
     ? {
@@ -136,6 +146,7 @@ const pairsToObject = (pairs: string[]) => {
  * Call state in Redis: call:{id} (hash) and call:user:{userId} → callId (one call per user).
  * Every transition is one Lua script, so concurrent requests (two tabs, accept vs hang up)
  * resolve to exactly one winner. Keys expire after CALL_KEY_TTL_S unless call:join renews them.
+ * Deadlines (ring, rejoin grace, party lease) live in the ZSET call:deadlines (call-deadlines.ts).
  */
 @Injectable()
 export class CallStateService implements OnModuleInit, OnModuleDestroy {
@@ -232,6 +243,39 @@ export class CallStateService implements OnModuleInit, OnModuleDestroy {
     return call && (call.callerId === userId || call.calleeId === userId)
       ? call
       : null;
+  }
+
+  // Adds / moves the given deadlines and removes others, in one round trip
+  async deadlines(
+    set: { member: string; at: number }[],
+    clear: string[] = [],
+  ): Promise<void> {
+    if (set.length === 0 && clear.length === 0) return;
+    const multi = this.client.multi();
+    if (clear.length) multi.zRem(DEADLINES_KEY, clear);
+    if (set.length) {
+      multi.zAdd(
+        DEADLINES_KEY,
+        set.map(({ member, at }) => ({ score: at, value: member })),
+      );
+    }
+    await multi.exec();
+  }
+
+  // Takes (removes) up to `max` deadlines due by `cutoff`; each one goes to exactly one caller
+  async claimDue(
+    cutoff: number,
+    max: number,
+  ): Promise<{ member: string; at: number }[]> {
+    const reply = (await this.client.eval(CLAIM, {
+      keys: [DEADLINES_KEY],
+      arguments: [String(cutoff), String(max)],
+    })) as string[];
+    const out: { member: string; at: number }[] = [];
+    for (let i = 0; i + 1 < reply.length; i += 2) {
+      out.push({ member: reply[i], at: Number(reply[i + 1]) });
+    }
+    return out;
   }
 
   private keysOf(call: StoredCall) {

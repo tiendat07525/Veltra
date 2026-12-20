@@ -4,7 +4,7 @@ import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Types } from 'mongoose';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
-import { User } from 'src/users/schemas/user.schema';
+import { RINGTONES, User } from 'src/users/schemas/user.schema';
 import { Conversation } from 'src/conversation/schemas/conversation.schema';
 import { RealtimeService } from 'src/realtime/realtime.service';
 import { SettingsService } from 'src/settings/settings.service';
@@ -18,7 +18,12 @@ describe('SettingsService', () => {
   const userId = me.toString();
 
   const DEFAULTS = {
-    notifications: { browser: true, sound: true, doNotDisturb: false },
+    notifications: {
+      browser: true,
+      sound: true,
+      doNotDisturb: false,
+      ringtone: 'default',
+    },
     chat: { enterToSend: true },
     mutedConversationIds: [] as string[],
   };
@@ -76,7 +81,12 @@ describe('SettingsService', () => {
 
       await expect(service.getSettings(userId)).resolves.toEqual({
         ...DEFAULTS,
-        notifications: { browser: true, sound: false, doNotDisturb: false },
+        notifications: {
+          browser: true,
+          sound: false,
+          doNotDisturb: false,
+          ringtone: 'default',
+        },
         mutedConversationIds: [convId.toString()],
       });
     });
@@ -118,6 +128,26 @@ describe('SettingsService', () => {
         userId,
         'settings:updated',
         { settings: result },
+      );
+    });
+
+    it('sets the ringtone; a stored ringtone no longer offered reads as the default', async () => {
+      userModel.findOneAndUpdate.mockReturnValue(
+        chain({ settings: { notifications: { ringtone: 'marimba' } } }),
+      );
+      const result = await service.update(userId, {
+        notifications: { ringtone: 'marimba' },
+      });
+      expect(writeCall()[1]).toEqual({
+        $set: { 'settings.notifications.ringtone': 'marimba' },
+      });
+      expect(result.notifications.ringtone).toBe('marimba');
+
+      userModel.findById.mockReturnValue(
+        chain({ settings: { notifications: { ringtone: 'retired-tone' } } }),
+      );
+      expect((await service.getSettings(userId)).notifications.ringtone).toBe(
+        'default',
       );
     });
 
@@ -222,11 +252,19 @@ describe('UpdateSettingsDto', () => {
     );
   });
 
+  it('accepts every offered ringtone', async () => {
+    for (const ringtone of RINGTONES) {
+      expect(await errorsFor({ notifications: { ringtone } })).toHaveLength(0);
+    }
+  });
+
   it.each([
     ['a non-boolean value', { notifications: { sound: 'false' } }],
     ['an unknown nested field', { notifications: { preview: true } }],
     ['an unknown top-level field', { mutedConversationIds: ['x'] }],
     ['a section that is not an object', { chat: true }],
+    ['a ringtone not offered', { notifications: { ringtone: 'siren' } }],
+    ['a ringtone that is not a string', { notifications: { ringtone: 1 } }],
   ])('rejects %s', async (_label, body) => {
     expect((await errorsFor(body)).length).toBeGreaterThan(0);
   });

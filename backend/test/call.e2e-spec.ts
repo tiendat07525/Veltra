@@ -2,7 +2,11 @@ import { ConflictException } from '@nestjs/common';
 import { Connection, Model, Types } from 'mongoose';
 import { createClient } from 'redis';
 import { CallService } from '../src/call/call.service';
-import { CallStateService } from '../src/call/call-state.service';
+import {
+  CallStateService,
+  DEADLINES_KEY,
+} from '../src/call/call-state.service';
+import { deadlineMember, parseDeadline } from '../src/call/call-deadlines';
 import { MessageService } from '../src/messages/message.service';
 import { Message, MessageSchema } from '../src/messages/schemas/message.schema';
 import {
@@ -17,6 +21,8 @@ jest.mock('../src/call/call.constants', () => ({
   ...jest.requireActual('../src/call/call.constants'),
   RING_TIMEOUT_MS: 300,
   REJOIN_GRACE_MS: 300,
+  PARTY_LEASE_MS: 600,
+  SWEEP_SLACK_MS: 50,
 }));
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -25,6 +31,8 @@ const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
  * Calls against a real Redis (state, Lua transitions) and a real replica set (the call message):
  * concurrent accepts / hang-ups have exactly one winner, every call is stored exactly once,
  * busy users get 409, and the ring / rejoin timers end only the call they were set for.
+ * Deadlines in Redis: a call left by an instance that died (timers gone) is ended and stored
+ * once by another instance's sweep.
  */
 describe('Calls (Real Redis + MongoDB replica set)', () => {
   const REDIS_URL = process.env.REDIS_URL || 'redis://127.0.0.1:6379';
@@ -92,6 +100,15 @@ describe('Calls (Real Redis + MongoDB replica set)', () => {
   afterAll(async () => {
     service?.onModuleDestroy();
     if (redis?.isOpen) {
+      // Deadlines left by these tests (their calls are gone)
+      const stale: string[] = [];
+      for (const member of await redis.zRange(DEADLINES_KEY, 0, -1)) {
+        const deadline = parseDeadline(member);
+        if (!deadline || !(await redis.exists(`call:${deadline.callId}`))) {
+          stale.push(member);
+        }
+      }
+      if (stale.length) await redis.zRem(DEADLINES_KEY, stale);
       const keys = usedUsers.map((id) => `call:user:${id}`);
       if (keys.length) await redis.del(keys);
       await redis.quit();
@@ -333,5 +350,108 @@ describe('Calls (Real Redis + MongoDB replica set)', () => {
       (m) => m.call?.status,
     );
     expect(statuses).toEqual(['missed', 'declined']);
+  });
+  // Another backend process on the same Redis / database (timers of its own)
+  const instance = () =>
+    new CallService(
+      conversationModel as any,
+      friendModel as any,
+      callState,
+      turn as any,
+      realtime as any,
+      messageService,
+      users as any,
+    );
+  const ringOn = async (on: CallService, p: Awaited<ReturnType<typeof pair>>) =>
+    (
+      await on.start(p.caller, {
+        conversationId: p.conversationId,
+        media: 'audio',
+      })
+    ).call;
+
+  it('restart while ringing: the next instance ends it as missed, stored once, no deadline left', async () => {
+    const dead = instance();
+    const p = await pair();
+    const call = await ringOn(dead, p);
+    dead.onModuleDestroy(); // the process is gone, and its ring timer with it
+    await wait(450);
+    expect((await callState.get(call.id))?.state).toBe('ringing');
+
+    const next = instance();
+    await next.sweep();
+    expect(await callState.get(call.id)).toBeNull();
+    const records = await callMessages(p.conversationId);
+    expect(records).toHaveLength(1);
+    expect(records[0]).toMatchObject({
+      clientMsgId: call.id,
+      call: { status: 'missed' },
+    });
+    expect(
+      await redis.zScore(
+        DEADLINES_KEY,
+        deadlineMember({ kind: 'ring', callId: call.id }),
+      ),
+    ).toBeNull();
+    // Both users are free again
+    const again = await ringOn(next, p);
+    await next.end(p.caller, again.id);
+    next.onModuleDestroy();
+  });
+
+  it('a party gone without a disconnect (its instance died): the lease drops the call', async () => {
+    const dead = instance();
+    const p = await pair();
+    const call = await ringOn(dead, p);
+    await dead.accept(p.callee, call.id);
+    await dead.join(p.caller, call.id, 'caller-1');
+    await dead.join(p.callee, call.id, 'callee-1');
+    dead.onModuleDestroy();
+
+    // Only the caller is still there (heartbeat through another instance)
+    const next = instance();
+    await wait(300);
+    await next.join(p.caller, call.id, 'caller-1');
+    await wait(400);
+    await next.sweep();
+
+    expect(await callState.get(call.id)).toBeNull();
+    const [record] = await callMessages(p.conversationId);
+    expect(record.call).toMatchObject({ status: 'completed' });
+    expect(realtime.emitToUser).toHaveBeenCalledWith(
+      p.caller,
+      'call:updated',
+      expect.objectContaining({ reason: 'dropped' }),
+    );
+    // The caller's own lease went with the call
+    expect(
+      await redis.zScore(
+        DEADLINES_KEY,
+        deadlineMember({ kind: 'lease', callId: call.id, role: 'caller' }),
+      ),
+    ).toBeNull();
+    next.onModuleDestroy();
+  });
+
+  it('two instances sweeping at once: the call ends and is stored exactly once', async () => {
+    const dead = instance();
+    const p = await pair();
+    const call = await ringOn(dead, p);
+    dead.onModuleDestroy();
+    await wait(450);
+
+    const [a, b] = [instance(), instance()];
+    await Promise.all([a.sweep(), b.sweep(), a.sweep(), b.sweep()]);
+    expect(await callState.get(call.id)).toBeNull();
+    expect(await callMessages(p.conversationId)).toHaveLength(1);
+    const missed = realtime.emitToUser.mock.calls.filter(
+      ([user, event, body]) =>
+        user === p.callee &&
+        event === 'call:updated' &&
+        (body as { reason?: string }).reason === 'missed',
+    );
+    expect(missed).toHaveLength(1);
+    a.onModuleDestroy();
+    b.onModuleDestroy();
   });
 });

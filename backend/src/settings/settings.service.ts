@@ -7,6 +7,7 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import {
   MAX_MUTED_CONVERSATIONS,
+  RINGTONES,
   User,
   UserDocument,
   UserSettings,
@@ -31,6 +32,10 @@ export function toSettingsPayload(stored?: StoredSettings | null) {
       browser: stored?.notifications?.browser ?? true,
       sound: stored?.notifications?.sound ?? true,
       doNotDisturb: stored?.notifications?.doNotDisturb ?? false,
+      // A value no longer offered falls back to the default
+      ringtone:
+        RINGTONES.find((r) => r === stored?.notifications?.ringtone) ??
+        'default',
     },
     chat: {
       enterToSend: stored?.chat?.enterToSend ?? true,
@@ -69,14 +74,14 @@ export class SettingsService {
   }
 
   async update(userId: string, dto: UpdateSettingsDto) {
-    // Only the fields sent are written (one $set path each)
-    const $set: Record<string, boolean> = {};
+    // Only the fields sent are written (one $set path each); values were checked by the DTO
+    const $set: Record<string, boolean | string> = {};
     for (const [section, values] of [
       ['notifications', dto.notifications],
       ['chat', dto.chat],
     ] as const) {
       for (const [key, value] of Object.entries(values ?? {})) {
-        if (typeof value === 'boolean') {
+        if (typeof value === 'boolean' || typeof value === 'string') {
           $set[`settings.${section}.${key}`] = value;
         }
       }

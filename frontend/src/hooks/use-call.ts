@@ -168,7 +168,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
       if (kind === 'ring' && (!s.notifications.sound || s.notifications.doNotDisturb || muted.has(conversationId))) {
         return;
       }
-      toneRef.current = startCallTone(kind);
+      toneRef.current = kind === 'ring' ? startCallTone(kind, s.notifications.ringtone) : startCallTone(kind);
     },
     [stopTone]
   );
