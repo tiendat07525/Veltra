@@ -1,3 +1,16 @@
+// Incoming-call ringtones (same list as RINGTONES in backend/src/users/schemas/user.schema.ts;
+// sounds in lib/call-tones.ts)
+export const RINGTONES = ['default', 'chime', 'soft', 'pulse', 'marimba'] as const;
+export type Ringtone = (typeof RINGTONES)[number];
+
+export const RINGTONE_LABELS: Record<Ringtone, string> = {
+  default: 'Mặc định',
+  chime: 'Chuông ngân',
+  soft: 'Nhẹ nhàng',
+  pulse: 'Dồn dập',
+  marimba: 'Marimba',
+};
+
 // The signed-in user's preferences (backend/src/settings), synced across devices
 export interface UserSettings {
   notifications: {
@@ -7,6 +20,8 @@ export interface UserSettings {
     sound: boolean;
     // No sound, no browser notifications (badges stay)
     doNotDisturb: boolean;
+    // Incoming calls (follows sound / doNotDisturb / mute)
+    ringtone: Ringtone;
   };
   chat: {
     // true: Enter sends, Shift+Enter new line; false: Ctrl/Cmd+Enter sends, Enter new line
@@ -22,7 +37,7 @@ export interface UserSettingsPatch {
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
-  notifications: { browser: true, sound: true, doNotDisturb: false },
+  notifications: { browser: true, sound: true, doNotDisturb: false, ringtone: 'default' },
   chat: { enterToSend: true },
   mutedConversationIds: [],
 };

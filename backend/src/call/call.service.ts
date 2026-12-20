@@ -5,6 +5,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnApplicationBootstrap,
   OnModuleDestroy,
 } from '@nestjs/common';
 import { InjectModel } from '@nestjs/mongoose';
@@ -26,10 +27,20 @@ import { RealtimeService } from '../realtime/realtime.service';
 import { UsersService } from '../users/users.service';
 import {
   CALL_KEY_TTL_S,
+  PARTY_LEASE_MS,
   REJOIN_GRACE_MS,
   RING_TIMEOUT_MS,
+  SWEEP_BATCH,
+  SWEEP_INTERVAL_MS,
+  SWEEP_SLACK_MS,
 } from './call.constants';
 import type { CallEndReason, CallRole, CallState } from './call.constants';
+import {
+  deadlineMember,
+  deadlinesOfCall,
+  parseDeadline,
+} from './call-deadlines';
+import type { CallDeadline } from './call-deadlines';
 import { CallStateService } from './call-state.service';
 import type { StoredCall } from './call-state.service';
 import { StartCallDto } from './dto/start-call.dto';
@@ -83,16 +94,20 @@ export function callRecordText(record: CallRecord): string {
 
 /**
  * 1-1 calls (message_logic.md §9, realtime.md §4 Calls). State lives only in Redis (CallStateService); a finished call is
- * stored once as a message of the caller. Ring and rejoin timers are local to this instance:
- * every finish is conditional, so a timer on another instance (or a late one) never ends the
- * wrong call, and the call keys expire after CALL_KEY_TTL_S if no instance is left to end it.
+ * stored once as a message of the caller. Ring and rejoin timers run on the instance that set
+ * them, and every deadline is also stored in Redis (call:deadlines): each instance sweeps the
+ * overdue ones, so a call still ends (and is recorded) after a restart or on a dead instance.
+ * A party that stops sending call:join (its instance died unseen) ends the call after
+ * PARTY_LEASE_MS. Every finish is conditional, so a late or repeated deadline never ends the wrong call.
  */
 @Injectable()
-export class CallService implements OnModuleDestroy {
+export class CallService implements OnApplicationBootstrap, OnModuleDestroy {
   private readonly logger = new Logger(CallService.name);
   private readonly ringTimers = new Map<string, NodeJS.Timeout>();
   // `${callId}:${socketId}` → timer that ends the call if that socket does not come back
   private readonly graceTimers = new Map<string, NodeJS.Timeout>();
+  private sweepTimer?: NodeJS.Timeout;
+  private sweeping = false;
 
   constructor(
     @InjectModel(Conversation.name)
@@ -106,7 +121,17 @@ export class CallService implements OnModuleDestroy {
     private readonly usersService: UsersService,
   ) {}
 
+  // After every onModuleInit (the Redis client is connected): sweep now (deadlines missed while
+  // this instance was down), then every SWEEP_INTERVAL_MS
+  onApplicationBootstrap() {
+    this.sweepTimer = setInterval(() => void this.sweep(), SWEEP_INTERVAL_MS);
+    this.sweepTimer.unref?.();
+    void this.sweep();
+  }
+
   onModuleDestroy() {
+    if (this.sweepTimer) clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
     for (const timer of [
       ...this.ringTimers.values(),
       ...this.graceTimers.values(),
@@ -183,6 +208,12 @@ export class CallService implements OnModuleDestroy {
     }, RING_TIMEOUT_MS);
     timer.unref?.();
     this.ringTimers.set(call.id, timer);
+    await this.schedule([
+      {
+        member: deadlineMember({ kind: 'ring', callId: call.id }),
+        at: Date.now() + RING_TIMEOUT_MS,
+      },
+    ]);
 
     return { call: payload, iceServers };
   }
@@ -211,6 +242,10 @@ export class CallService implements OnModuleDestroy {
       throw new ConflictException('Cuộc gọi đã được trả lời');
     }
     this.clearRing(call.id);
+    await this.schedule(
+      [],
+      [deadlineMember({ kind: 'ring', callId: call.id })],
+    );
 
     const payload = toCallPayload({ ...call, state: 'active', acceptedAt });
     // Both parties, every tab: the callee's other tabs stop ringing
@@ -293,6 +328,25 @@ export class CallService implements OnModuleDestroy {
     }
     // A heartbeat (same socket again) changes nothing for anyone
     const newSocket = result.previousSocket !== socketId;
+    // This party is alive: move its lease; a replaced socket no longer needs its grace deadline
+    await this.schedule(
+      [
+        {
+          member: deadlineMember({ kind: 'lease', callId, role: result.role }),
+          at: Date.now() + PARTY_LEASE_MS,
+        },
+      ],
+      newSocket && result.previousSocket
+        ? [
+            deadlineMember({
+              kind: 'grace',
+              callId,
+              role: result.role,
+              socketId: result.previousSocket,
+            }),
+          ]
+        : [],
+    );
     if (newSocket && result.previousSocket) {
       // That tab (if it is still open) no longer carries the call
       this.realtime.emitToSocket(result.previousSocket, 'call:moved', {
@@ -335,6 +389,67 @@ export class CallService implements OnModuleDestroy {
     }, REJOIN_GRACE_MS);
     timer.unref?.();
     this.graceTimers.set(key, timer);
+    void this.schedule([
+      {
+        member: deadlineMember({ kind: 'grace', callId, role, socketId }),
+        at: Date.now() + REJOIN_GRACE_MS,
+      },
+    ]);
+  }
+
+  /**
+   * Ends the calls whose deadlines are overdue (by SWEEP_SLACK_MS: the local timer normally acts
+   * first). Each deadline is claimed by one instance; the finish itself is conditional anyway.
+   */
+  async sweep(now = Date.now()): Promise<void> {
+    if (this.sweeping) return;
+    this.sweeping = true;
+    try {
+      const due = await this.callState.claimDue(
+        now - SWEEP_SLACK_MS,
+        SWEEP_BATCH,
+      );
+      for (const { member, at } of due) {
+        const deadline = parseDeadline(member);
+        if (deadline) await this.runDeadline(deadline, at);
+      }
+    } catch (err: unknown) {
+      this.logger.warn(`[Call] quét hạn cuộc gọi: ${errorMessage(err)}`);
+    } finally {
+      this.sweeping = false;
+    }
+  }
+
+  private async runDeadline(deadline: CallDeadline, at: number) {
+    try {
+      if (deadline.kind === 'grace') {
+        await this.finishDropped(
+          deadline.callId,
+          deadline.role,
+          deadline.socketId,
+        );
+        return;
+      }
+      const call = await this.callState.get(deadline.callId);
+      if (!call) return;
+      if (deadline.kind === 'ring') {
+        await this.finishIf(call, { state: 'ringing' }, 'missed');
+      } else if (call.state === 'active') {
+        // The duration stops at the party's last call:join
+        await this.finishIf(
+          call,
+          { state: 'active' },
+          'dropped',
+          at - PARTY_LEASE_MS,
+        );
+      } else if (deadline.role === 'caller') {
+        await this.finishIf(call, { state: 'ringing' }, 'canceled');
+      }
+    } catch (err: unknown) {
+      this.logger.error(
+        `[Call] xử lý hạn ${deadline.kind}: ${errorMessage(err)}`,
+      );
+    }
   }
 
   private async finishDropped(
@@ -367,10 +482,11 @@ export class CallService implements OnModuleDestroy {
     call: StoredCall,
     when: { state: CallState },
     reason: CallEndReason,
+    endedAt?: number,
   ): Promise<StoredCall | null> {
     try {
       const finished = await this.callState.finish(call, when);
-      if (finished) await this.onFinished(finished, reason);
+      if (finished) await this.onFinished(finished, reason, endedAt);
       return finished;
     } catch (err: unknown) {
       this.logger.error(`[Call] kết thúc cuộc gọi: ${errorMessage(err)}`);
@@ -378,13 +494,24 @@ export class CallService implements OnModuleDestroy {
     }
   }
 
-  private async onFinished(call: StoredCall, reason: CallEndReason) {
+  private async onFinished(
+    call: StoredCall,
+    reason: CallEndReason,
+    endedAt = Date.now(),
+  ) {
     this.clearRing(call.id);
+    const sockets = [call.callerSocket, call.calleeSocket].filter(
+      (id): id is string => Boolean(id),
+    );
     for (const key of [...this.graceTimers.keys()]) {
-      if (key.startsWith(`${call.id}:`))
-        this.clearGrace(call.id, key.slice(call.id.length + 1));
+      if (key.startsWith(`${call.id}:`)) {
+        const socketId = key.slice(call.id.length + 1);
+        this.clearGrace(call.id, socketId);
+        sockets.push(socketId);
+      }
     }
-    const durationSec = this.durationOf(call, reason);
+    await this.schedule([], deadlinesOfCall(call.id, [...new Set(sockets)]));
+    const durationSec = this.durationOf(call, reason, endedAt);
     const ended = {
       call: { ...toCallPayload(call), state: 'ended' as const },
       reason,
@@ -393,12 +520,16 @@ export class CallService implements OnModuleDestroy {
     for (const id of [call.callerId, call.calleeId]) {
       this.realtime.emitToUser(id, 'call:updated', ended);
     }
-    await this.record(call, reason);
+    await this.record(call, reason, endedAt);
   }
 
   // Stored once per call (clientMsgId = callId); a failure is logged, the call is over anyway
-  private async record(call: StoredCall, reason: CallEndReason) {
-    const durationSec = this.durationOf(call, reason);
+  private async record(
+    call: StoredCall,
+    reason: CallEndReason,
+    endedAt = Date.now(),
+  ) {
+    const durationSec = this.durationOf(call, reason, endedAt);
     const record: CallRecord = {
       media: call.media,
       status: RECORD_STATUS[reason],
@@ -419,14 +550,30 @@ export class CallService implements OnModuleDestroy {
     }
   }
 
-  private durationOf(call: StoredCall, reason: CallEndReason) {
+  private durationOf(
+    call: StoredCall,
+    reason: CallEndReason,
+    endedAt = Date.now(),
+  ) {
     if (RECORD_STATUS[reason] !== 'completed' || !call.acceptedAt) {
       return undefined;
     }
     return Math.max(
       0,
-      Math.floor((Date.now() - Date.parse(call.acceptedAt)) / 1000),
+      Math.floor((endedAt - Date.parse(call.acceptedAt)) / 1000),
     );
+  }
+
+  // Deadline bookkeeping in Redis is best effort: the local timers still run without it
+  private async schedule(
+    set: { member: string; at: number }[],
+    clear: string[] = [],
+  ) {
+    try {
+      await this.callState.deadlines(set, clear);
+    } catch (err: unknown) {
+      this.logger.warn(`[Call] lưu hạn cuộc gọi: ${errorMessage(err)}`);
+    }
   }
 
   // The call, if the user is one of its parties (otherwise 404: never reveal other calls)

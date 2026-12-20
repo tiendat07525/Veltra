@@ -14,11 +14,19 @@ import {
 } from '../src/call/call.service';
 import type { StoredCall } from '../src/call/call-state.service';
 import {
+  PARTY_LEASE_MS,
   RING_TIMEOUT_MS,
   REJOIN_GRACE_MS,
   SIGNAL_LIMIT,
   SIGNAL_MAX_BYTES,
+  SWEEP_BATCH,
+  SWEEP_SLACK_MS,
 } from '../src/call/call.constants';
+import {
+  deadlineMember,
+  deadlinesOfCall,
+  parseDeadline,
+} from '../src/call/call-deadlines';
 import { TurnService } from '../src/call/turn.service';
 import { StartCallDto } from '../src/call/dto/start-call.dto';
 import { validate } from 'class-validator';
@@ -224,6 +232,8 @@ describe('CallService', () => {
       finish: jest.fn(),
       get: jest.fn(),
       activeFor: jest.fn(),
+      deadlines: jest.fn().mockResolvedValue(undefined),
+      claimDue: jest.fn().mockResolvedValue([]),
     };
     turn = { iceServers: jest.fn().mockResolvedValue(ICE) };
     realtime = { emitToUser: jest.fn(), emitToSocket: jest.fn() };
@@ -599,6 +609,242 @@ describe('CallService', () => {
       expect(messageService.recordCall.mock.calls[0][3].status).toBe(
         'completed',
       );
+    });
+  });
+  describe('deadlines in Redis (restart / dead instance)', () => {
+    const ring = deadlineMember({ kind: 'ring', callId: CALL_ID });
+    const lease = (role: 'caller' | 'callee') =>
+      deadlineMember({ kind: 'lease', callId: CALL_ID, role });
+    const grace = (role: 'caller' | 'callee', socketId: string) =>
+      deadlineMember({ kind: 'grace', callId: CALL_ID, role, socketId });
+    // Every (set, clear) pair written to call:deadlines
+    const writes = () =>
+      callState.deadlines.mock.calls as [
+        { member: string; at: number }[],
+        string[],
+      ][];
+
+    it('members round-trip; anything unknown parses to null', () => {
+      for (const d of [
+        { kind: 'ring', callId: CALL_ID },
+        { kind: 'lease', callId: CALL_ID, role: 'callee' },
+        { kind: 'grace', callId: CALL_ID, role: 'caller', socketId: 's:1' },
+      ] as const) {
+        expect(parseDeadline(deadlineMember(d))).toEqual(d);
+      }
+      for (const bad of [
+        '',
+        'ring',
+        'ring:x:caller',
+        'lease:x:host',
+        'lease:x:caller:s',
+        'grace:x:caller',
+        'other:x',
+      ]) {
+        expect(parseDeadline(bad)).toBeNull();
+      }
+    });
+
+    it('start stores the ring deadline, accept removes it', async () => {
+      const before = Date.now();
+      const { call } = await service.start(caller, dto);
+      const [[set, clear]] = writes();
+      expect(clear).toEqual([]);
+      expect(set).toEqual([
+        {
+          member: deadlineMember({ kind: 'ring', callId: call.id }),
+          at: expect.any(Number),
+        },
+      ]);
+      expect(set[0].at).toBeGreaterThanOrEqual(before + RING_TIMEOUT_MS);
+
+      callState.deadlines.mockClear();
+      callState.get.mockResolvedValue(ringing());
+      await service.accept(callee, CALL_ID);
+      expect(writes()).toEqual([[[], [ring]]]);
+    });
+
+    it('join moves the lease of that party; a new socket clears the old one’s grace', async () => {
+      callState.get.mockResolvedValue(ringing({ state: 'active' }));
+      callState.join.mockResolvedValueOnce({
+        ok: true,
+        role: 'callee',
+        state: 'active',
+        previousSocket: 'old',
+        peerSocket: '',
+      });
+      const before = Date.now();
+      await service.join(callee, CALL_ID, 'new');
+      const [[set, clear]] = writes();
+      expect(set.map((d) => d.member)).toEqual([lease('callee')]);
+      expect(set[0].at).toBeGreaterThanOrEqual(before + PARTY_LEASE_MS);
+      expect(clear).toEqual([grace('callee', 'old')]);
+
+      // A heartbeat only moves the lease
+      callState.join.mockResolvedValueOnce({
+        ok: true,
+        role: 'callee',
+        state: 'active',
+        previousSocket: 'new',
+        peerSocket: '',
+      });
+      await service.join(callee, CALL_ID, 'new');
+      expect(writes()[1][1]).toEqual([]);
+    });
+
+    it('socketLeft stores the grace deadline; the end of a call removes all of them', async () => {
+      service.socketLeft(CALL_ID, 'caller', 's1');
+      await Promise.resolve();
+      expect(writes()[0][0]).toEqual([
+        { member: grace('caller', 's1'), at: expect.any(Number) },
+      ]);
+
+      const active = ringing({
+        state: 'active',
+        acceptedAt: new Date().toISOString(),
+        calleeSocket: 's9',
+      });
+      callState.get.mockResolvedValue(active);
+      callState.finish.mockResolvedValueOnce(active);
+      callState.deadlines.mockClear();
+      await service.end(callee, CALL_ID);
+      expect(writes()).toEqual([[[], deadlinesOfCall(CALL_ID, ['s9', 's1'])]]);
+    });
+
+    it('sweep: an overdue ring ends the call as missed', async () => {
+      callState.claimDue.mockResolvedValueOnce([{ member: ring, at: 1 }]);
+      callState.get.mockResolvedValue(ringing());
+      callState.finish.mockResolvedValueOnce(ringing());
+      await service.sweep(10_000);
+      expect(callState.claimDue).toHaveBeenCalledWith(
+        10_000 - SWEEP_SLACK_MS,
+        SWEEP_BATCH,
+      );
+      expect(callState.finish).toHaveBeenCalledWith(ringing(), {
+        state: 'ringing',
+      });
+      expect(messageService.recordCall.mock.calls[0][3]).toEqual({
+        media: 'audio',
+        status: 'missed',
+      });
+    });
+
+    it('sweep: an overdue grace ends the call only if that socket is still the joined one', async () => {
+      const active = ringing({
+        state: 'active',
+        acceptedAt: new Date().toISOString(),
+        callerSocket: 's1',
+      });
+      callState.claimDue.mockResolvedValueOnce([
+        { member: grace('caller', 's1'), at: 1 },
+      ]);
+      callState.get.mockResolvedValue(active);
+      callState.finish.mockResolvedValueOnce(active);
+      await service.sweep();
+      expect(callState.finish).toHaveBeenCalledWith(active, {
+        socket: { role: 'caller', id: 's1' },
+      });
+      expect(eventsTo(caller, 'call:updated')[0]).toMatchObject({
+        reason: 'dropped',
+      });
+    });
+
+    it('sweep: an overdue lease drops an active call; the duration stops at the last join', async () => {
+      const acceptedAt = Date.parse('2026-12-01T10:00:00.000Z');
+      const active = ringing({
+        state: 'active',
+        acceptedAt: new Date(acceptedAt).toISOString(),
+      });
+      // Last join 65 s after the answer
+      const due = acceptedAt + 65_000 + PARTY_LEASE_MS;
+      callState.claimDue.mockResolvedValueOnce([
+        { member: lease('callee'), at: due },
+      ]);
+      callState.get.mockResolvedValue(active);
+      callState.finish.mockResolvedValueOnce(active);
+      await service.sweep();
+      expect(callState.finish).toHaveBeenCalledWith(active, {
+        state: 'active',
+      });
+      expect(eventsTo(caller, 'call:updated')[0]).toMatchObject({
+        reason: 'dropped',
+        durationSec: 65,
+      });
+      expect(messageService.recordCall.mock.calls[0][3]).toEqual({
+        media: 'audio',
+        status: 'completed',
+        durationSec: 65,
+      });
+    });
+
+    it('sweep: the caller’s lease while ringing cancels; the callee’s does nothing', async () => {
+      callState.claimDue.mockResolvedValueOnce([
+        { member: lease('callee'), at: 1 },
+        { member: lease('caller'), at: 1 },
+      ]);
+      callState.get.mockResolvedValue(ringing());
+      callState.finish.mockResolvedValueOnce(ringing());
+      await service.sweep();
+      expect(callState.finish).toHaveBeenCalledTimes(1);
+      expect(eventsTo(callee, 'call:updated')[0]).toMatchObject({
+        reason: 'canceled',
+      });
+    });
+
+    it('sweep: unknown members and gone calls are dropped; errors are logged, never thrown', async () => {
+      callState.claimDue.mockResolvedValueOnce([
+        { member: 'nonsense', at: 1 },
+        { member: ring, at: 1 },
+      ]);
+      callState.get.mockResolvedValue(null);
+      await service.sweep();
+      expect(callState.get).toHaveBeenCalledTimes(1);
+      expect(callState.finish).not.toHaveBeenCalled();
+
+      callState.claimDue.mockRejectedValueOnce(new Error('redis down'));
+      await expect(service.sweep()).resolves.toBeUndefined();
+
+      // A failing finish of one deadline does not stop the next one
+      callState.claimDue.mockResolvedValueOnce([
+        { member: ring, at: 1 },
+        { member: lease('caller'), at: 1 },
+      ]);
+      callState.get.mockResolvedValue(ringing());
+      callState.finish
+        .mockRejectedValueOnce(new Error('lua error'))
+        .mockResolvedValueOnce(ringing());
+      await service.sweep();
+      expect(callState.finish).toHaveBeenCalledTimes(2);
+    });
+
+    it('one sweep at a time', async () => {
+      let release!: (v: { member: string; at: number }[]) => void;
+      callState.claimDue.mockReturnValueOnce(
+        new Promise((resolve) => (release = resolve)),
+      );
+      const first = service.sweep();
+      await service.sweep();
+      expect(callState.claimDue).toHaveBeenCalledTimes(1);
+      release([]);
+      await first;
+      await service.sweep();
+      expect(callState.claimDue).toHaveBeenCalledTimes(2);
+    });
+
+    it('a Redis failure while storing a deadline does not fail the call', async () => {
+      callState.deadlines.mockRejectedValue(new Error('redis down'));
+      await expect(service.start(caller, dto)).resolves.toMatchObject({
+        call: { state: 'ringing' },
+      });
+    });
+
+    it('bootstrap sweeps at once and then on an interval, stopped on destroy', () => {
+      jest.useFakeTimers();
+      service.onApplicationBootstrap();
+      expect(callState.claimDue).toHaveBeenCalledTimes(1);
+      service.onModuleDestroy();
+      jest.advanceTimersByTime(60_000);
+      expect(callState.claimDue).toHaveBeenCalledTimes(1);
     });
   });
 });

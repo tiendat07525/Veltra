@@ -3,6 +3,16 @@ import { HydratedDocument, Types } from 'mongoose';
 
 export type UserDocument = HydratedDocument<User>;
 
+// Incoming-call ringtones (made with Web Audio in the browser, frontend/src/lib/call-tones.ts)
+export const RINGTONES = [
+  'default',
+  'chime',
+  'soft',
+  'pulse',
+  'marimba',
+] as const;
+export type Ringtone = (typeof RINGTONES)[number];
+
 // Per-user preferences (settings module). Read only through SettingsService:
 // the whole object is `select: false`, so profiles and populates never include it.
 @Schema({ _id: false })
@@ -18,6 +28,10 @@ export class NotificationSettings {
   // No sound and no browser notifications at all (badges stay)
   @Prop({ type: Boolean, default: false })
   doNotDisturb: boolean;
+
+  // Played for incoming calls (follows sound / Do Not Disturb / conversation mute)
+  @Prop({ type: String, enum: RINGTONES, default: 'default' })
+  ringtone: Ringtone;
 }
 
 export const NotificationSettingsSchema =
