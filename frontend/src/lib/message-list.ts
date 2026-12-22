@@ -51,12 +51,16 @@ export function prependOlderPage(held: Message[], page: Message[]): Message[] {
 }
 
 // A message is never un-revoked: a response built before the revoke must not bring its content (or its
-// reactions) back. `revoked` maps message id -> the text shown instead.
+// reactions) back, nor its text in the quote of a reply. `revoked` maps message id -> the text shown instead.
 export function applyRevokes(list: Message[], revoked: ReadonlyMap<string, string>): Message[] {
   if (revoked.size === 0) return list;
   return list.map((m) => {
     const content = revoked.get(String(m._id));
-    return content === undefined ? m : { ...m, isRevoked: true, content, attachments: undefined, reactions: undefined };
+    const next =
+      content === undefined ? m : { ...m, isRevoked: true, content, attachments: undefined, reactions: undefined };
+    const quoted = next.replyTo && revoked.get(String(next.replyTo.messageId));
+    if (quoted === undefined || !next.replyTo || next.replyTo.revoked) return next;
+    return { ...next, replyTo: { ...next.replyTo, preview: quoted, revoked: true } };
   });
 }
 

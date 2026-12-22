@@ -4,7 +4,7 @@ import { UsersService } from '../src/users/users.service';
 import { User, UserSchema } from '../src/users/schemas/user.schema';
 import * as bcrypt from 'bcrypt';
 import { BadRequestException } from '@nestjs/common';
-import { model, Types } from 'mongoose';
+import { Error, model, Types } from 'mongoose';
 
 describe('UsersService (Security & Password Hashing)', () => {
   let service: UsersService;
@@ -290,26 +290,30 @@ describe('UsersService (Security & Password Hashing)', () => {
 });
 
 describe('UserSchema constraints', () => {
-  // Model on the default (unconnected) mongoose instance: validateSync needs no database
+  // Model on the default (unconnected) mongoose instance: validate() needs no database
   const UserModel = model('UserSchemaConstraintsSpec', UserSchema);
   const valid = {
     username: 'alice',
     email: 'alice@example.com',
     password: '$2b$10$hash',
   };
+  // The validation error of a document, or undefined when it is valid
+  const errorsOf = (doc: InstanceType<typeof UserModel>) =>
+    doc.validate().then(
+      () => undefined,
+      (err: Error.ValidationError) => err.errors,
+    );
 
-  it('should require username and email', () => {
+  it('should require username and email', async () => {
     const missingUsername = new UserModel({ ...valid, username: undefined });
     const missingEmail = new UserModel({ ...valid, email: undefined });
 
-    expect(missingUsername.validateSync()?.errors.username?.kind).toBe(
-      'required',
-    );
-    expect(missingEmail.validateSync()?.errors.email?.kind).toBe('required');
+    expect((await errorsOf(missingUsername))?.username?.kind).toBe('required');
+    expect((await errorsOf(missingEmail))?.email?.kind).toBe('required');
   });
 
-  it('should accept a complete user', () => {
-    expect(new UserModel(valid).validateSync()).toBeUndefined();
+  it('should accept a complete user', async () => {
+    expect(await errorsOf(new UserModel(valid))).toBeUndefined();
   });
 
   it('should not index password, while username and email stay unique', () => {

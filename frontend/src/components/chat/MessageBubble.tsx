@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, Phone, PhoneMissed, PhoneOff, RotateCcw, SmilePlus, Video } from 'lucide-react';
+import { AlertCircle, Pencil, Phone, PhoneMissed, PhoneOff, Reply, RotateCcw, SmilePlus, Video } from 'lucide-react';
 import { Conversation } from '@/types/conversation';
 import { Message, ReactionEmoji } from '@/types/message';
 import { formatTime } from '@/lib/utils';
@@ -13,6 +13,7 @@ import { MessageActionOverlay } from './MessageActionOverlay';
 import { ReactionPicker } from './ReactionPicker';
 import { groupReactions, myReaction } from '@/lib/reactions';
 import { describeCallRecord } from '@/lib/call-format';
+import { canEditMessage, canReplyTo } from '@/lib/message-edit';
 import type { CallMedia } from '@/types/call';
 
 interface MessageBubbleProps {
@@ -27,6 +28,13 @@ interface MessageBubbleProps {
   onOpenImage: (url: string, name: string) => void;
   // Call records in a direct conversation: "Gọi lại"
   onCallAgain?: (media: CallMedia) => void;
+  // "Trả lời" / "Sửa": the composer takes over (ChatInput)
+  onReply?: (msg: Message) => void;
+  onEdit?: (msg: Message) => void;
+  // The quote of a reply was clicked: show the original
+  onJumpToMessage?: (messageId: string, seq?: number) => void;
+  // Briefly marked after a jump to it
+  highlighted?: boolean;
 }
 
 // senderId as a string, also when the server sent a populated / serialized object
@@ -57,6 +65,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onRetryMessage,
   onOpenImage,
   onCallAgain,
+  onReply,
+  onEdit,
+  onJumpToMessage,
+  highlighted = false,
 }) => {
   const [revokeError, setRevokeError] = useState<string | null>(null);
   const [reactError, setReactError] = useState<string | null>(null);
@@ -76,13 +88,17 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   // Call records cannot be revoked (the server refuses too)
   const canRevoke = msg.type !== 'system' && msg.type !== 'call' && isOwn && !msg.isRevoked && !isPending && !!onRevokeMessage;
   const canReact = msg.type !== 'system' && !msg.isRevoked && !isPending && !!onReactMessage;
-  const hasMenu = canRevoke || canReact;
+  const canReply = canReplyTo(msg) && !!onReply;
+  // By this device's clock, display only: the server checks the window again
+  const canEdit = canEditMessage(msg, currentUserId) && !!onEdit;
+  const hasMenu = canRevoke || canReact || canReply || canEdit;
   const reactionGroups = groupReactions(msg.reactions, currentUserId);
   const mine = myReaction(msg.reactions, currentUserId);
   const callRecord = msg.type === 'call' && msg.call && !msg.isRevoked ? msg.call : null;
   const callText = callRecord ? describeCallRecord(callRecord, isOwn) : null;
 
-  // Touch only: long press opens the menu (reactions, "Thu hồi" on own messages); desktop keeps the hover buttons
+  // Touch only: long press opens the menu (reactions, "Trả lời", "Sửa" / "Thu hồi" on own messages);
+  // desktop keeps the hover buttons
   const longPress = useLongPress(
     () => {
       if (bubbleRef.current) setPressedRect(bubbleRef.current.getBoundingClientRect());
@@ -173,6 +189,25 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           })()}
         </p>
       )}
+      {msg.replyTo && !msg.isRevoked && (
+        <button
+          type="button"
+          disabled={inMenu || !onJumpToMessage}
+          onClick={() => onJumpToMessage?.(msg.replyTo!.messageId, msg.replyTo!.seq)}
+          className={`block w-full min-w-32 mb-1.5 px-2.5 py-1.5 rounded-lg border-l-2 text-left text-[12px] leading-snug transition-colors disabled:cursor-default ${
+            isOwn ? 'border-white/70 bg-white/15 enabled:hover:bg-white/25' : 'border-accent bg-surface enabled:hover:bg-surface-2'
+          }`}
+          title={onJumpToMessage && !inMenu ? 'Xem tin nhắn gốc' : undefined}
+          aria-label={`Trả lời ${nameOf(msg.replyTo.senderId)}: ${msg.replyTo.preview}`}
+        >
+          <span className={`block font-semibold truncate ${isOwn ? '' : 'text-accent'}`}>
+            {nameOf(msg.replyTo.senderId)}
+          </span>
+          <span className={`block truncate ${msg.replyTo.revoked ? 'italic opacity-70' : 'opacity-90'}`}>
+            {msg.replyTo.preview}
+          </span>
+        </button>
+      )}
       {!msg.isRevoked && msg.attachments?.length ? (
         <div className={msg.content ? 'mb-1.5' : ''}>
           <MessageAttachments attachments={msg.attachments} isOwn={isOwn} onOpenImage={onOpenImage} />
@@ -245,6 +280,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
             msg.isRevoked ? 'text-fg-muted' : isOwn ? 'text-white/80' : 'text-fg-muted'
           }`}
         >
+          {msg.editedAt && !msg.isRevoked && <span title={`Đã sửa lúc ${formatTime(msg.editedAt)}`}>Đã chỉnh sửa · </span>}
           {formatTime(msg.createdAt)}
         </p>
       )}
@@ -252,7 +288,10 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   );
 
   return (
-    <div className="mb-2.5">
+    <div
+      data-message-id={msg._id}
+      className={`mb-2.5 rounded-2xl transition-colors duration-700 ${highlighted ? 'bg-accent-soft' : ''}`}
+    >
       <div className={`flex group ${isOwn ? 'justify-end' : 'justify-start'}`}>
         {/* Hover buttons (mouse), beside the bubble on the inner side; touch screens use the long-press menu */}
         {hasMenu && (
@@ -285,6 +324,28 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                   />
                 )}
               </div>
+            )}
+            {canReply && (
+              <button
+                type="button"
+                onClick={() => onReply?.(msg)}
+                className="p-1.5 text-fg-muted hover:text-fg hover:bg-surface-2 rounded-full transition-colors"
+                title="Trả lời"
+                aria-label="Trả lời"
+              >
+                <Reply className="w-3.5 h-3.5" />
+              </button>
+            )}
+            {canEdit && (
+              <button
+                type="button"
+                onClick={() => onEdit?.(msg)}
+                className="p-1.5 text-fg-muted hover:text-fg hover:bg-surface-2 rounded-full transition-colors"
+                title="Sửa tin nhắn"
+                aria-label="Sửa tin nhắn"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+              </button>
             )}
             {canRevoke && (
               <button
@@ -372,8 +433,34 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     closeMenu();
                     pick(emoji);
                   }}
-                  className={`p-1.5 justify-between ${canRevoke ? 'border-b border-line' : ''}`}
+                  className={`p-1.5 justify-between ${canRevoke || canReply || canEdit ? 'border-b border-line' : ''}`}
                 />
+              )}
+              {canReply && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeMenu();
+                    onReply?.(msg);
+                  }}
+                  className="w-full min-h-11 px-4 flex items-center gap-3 text-sm font-medium text-fg hover:bg-surface-2 active:bg-surface-2 transition-colors"
+                >
+                  <Reply className="w-4 h-4" aria-hidden="true" />
+                  Trả lời
+                </button>
+              )}
+              {canEdit && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    closeMenu();
+                    onEdit?.(msg);
+                  }}
+                  className="w-full min-h-11 px-4 flex items-center gap-3 text-sm font-medium text-fg hover:bg-surface-2 active:bg-surface-2 transition-colors"
+                >
+                  <Pencil className="w-4 h-4" aria-hidden="true" />
+                  Sửa
+                </button>
               )}
               {canRevoke && (
                 <button

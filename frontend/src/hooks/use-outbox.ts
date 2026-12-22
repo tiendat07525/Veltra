@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Message } from '@/types/message';
+import { Message, ReplyRef } from '@/types/message';
 import { messageService } from '@/services/api/message.service';
 import { uuidv7 } from '@/lib/utils';
 import { isRetryableSendError } from '@/lib/message-list';
@@ -90,6 +90,7 @@ export function useOutbox(onStored: (saved: Message) => void) {
             content: pending.content || undefined,
             clientMsgId,
             ...(attachments.length ? { attachments } : {}),
+            ...(pending.replyTo ? { replyToMessageId: pending.replyTo.messageId } : {}),
           });
           remove((m) => m.clientMsgId === clientMsgId);
           if (res.data) onStoredRef.current(res.data);
@@ -108,7 +109,7 @@ export function useOutbox(onStored: (saved: Message) => void) {
   );
 
   const send = useCallback(
-    (conversationId: string, senderId: string, content: string, files: File[] = []) => {
+    (conversationId: string, senderId: string, content: string, files: File[] = [], replyTo?: ReplyRef) => {
       const text = content.trim();
       const clientMsgId = uuidv7();
       const attachments = uploads.prepare(clientMsgId, files);
@@ -121,6 +122,8 @@ export function useOutbox(onStored: (saved: Message) => void) {
         senderId,
         content: text || undefined,
         ...(attachments.length ? { attachments } : {}),
+        // Built here for display; the stored copy brings the server's quote
+        ...(replyTo ? { replyTo } : {}),
         // Display only (date separator); the list is never sorted by this
         createdAt: new Date().toISOString(),
         status: 'sending',

@@ -1,9 +1,10 @@
 'use client';
 
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { FileText, Paperclip, Send, Smile, X } from 'lucide-react';
+import { Check, FileText, Paperclip, Pencil, Reply, Send, Smile, X } from 'lucide-react';
 import { Conversation } from '@/types/conversation';
-import { AttachmentKind } from '@/types/message';
+import { AttachmentKind, Message } from '@/types/message';
+import { quoteOf } from '@/lib/message-edit';
 import {
   ATTACHMENT_ACCEPT,
   MAX_ATTACHMENTS_PER_MESSAGE,
@@ -24,13 +25,23 @@ interface ChatInputProps {
   conversation: Conversation;
   conversationName: string;
   // files: already checked with classifyFile
-  onSendMessage: (content: string, files: File[]) => void;
+  // replyTo: set while "Đang trả lời" is shown
+  onSendMessage: (content: string, files: File[], replyTo?: Message) => void;
   // Presence / typing (usePresence)
   typingUserIds?: string[];
   onTyping?: (conversationId: string) => void;
   onStopTyping?: () => void;
   // Settings: true → Enter sends (Shift+Enter new line); false → Ctrl/⌘+Enter sends
   enterToSend?: boolean;
+  // "Trả lời": the next message replies to this one (bar above the composer, ✕ / Esc cancels)
+  replyTo?: Message | null;
+  // "Sửa": the composer holds this message's text; sending saves it (✕ / Esc cancels)
+  editing?: Message | null;
+  onCancelCompose?: () => void;
+  // Rejects with an Error shown above the composer (the text stays)
+  onSaveEdit?: (messageId: string, content: string) => Promise<void>;
+  // Display name for a quoted sender ('Bạn' for me)
+  nameOf?: (userId: string) => string;
 }
 
 /**
@@ -46,8 +57,27 @@ export const ChatInput: React.FC<ChatInputProps> = ({
   onTyping,
   onStopTyping,
   enterToSend = true,
+  replyTo = null,
+  editing = null,
+  onCancelCompose,
+  onSaveEdit,
+  nameOf = () => 'Người dùng',
 }) => {
   const [inputValue, setInputValue] = useState('');
+  // Failed save of an edit, shown above the composer of that message
+  const [editError, setEditError] = useState<{ messageId: string; message: string } | null>(null);
+  const editErrorMessage = editing && editError?.messageId === editing._id ? editError.message : null;
+  const [saving, setSaving] = useState(false);
+  // The message the box holds the text of, and what was typed before "Sửa" took the box over
+  // (back once the edit is saved or canceled)
+  const editingId = editing?._id ?? null;
+  const [editState, setEditState] = useState<{ id: string | null; draft: string }>({ id: null, draft: '' });
+  if (editState.id !== editingId) {
+    const draft = editState.id === null ? inputValue : editState.draft;
+    setEditState({ id: editingId, draft });
+    setInputValue(editingId ? (editing?.content ?? '') : draft);
+    setEditError(null);
+  }
   // Picked files belong to one conversation: switching conversation shows an empty selection
   const [selection, setSelection] = useState<{ conversationId: string | null; files: SelectedFile[] }>({
     conversationId: null,
@@ -113,6 +143,26 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     inputRef.current?.focus();
   }, [conversation]);
 
+  // Entering / leaving edit mode: caret at the end of the text now in the box
+  const firstRender = useRef(true);
+  useEffect(() => {
+    if (firstRender.current) {
+      firstRender.current = false;
+      return;
+    }
+    const el = inputRef.current;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(el.value.length, el.value.length);
+    lastSelection.current = { start: el.value.length, end: el.value.length };
+    resizeInput();
+  }, [editingId]);
+
+  // "Trả lời": type right away
+  useEffect(() => {
+    if (replyTo) inputRef.current?.focus();
+  }, [replyTo]);
+
   const revokePreviews = (files: SelectedFile[]) =>
     files.forEach((f) => f.previewUrl && URL.revokeObjectURL(f.previewUrl));
 
@@ -149,10 +199,45 @@ export const ChatInput: React.FC<ChatInputProps> = ({
     setSelection((prev) => ({ ...prev, files: prev.files.filter((_, i) => i !== index) }));
   };
 
+  // A message with files may lose its caption; any other edit needs text
+  const canSaveEdit = !!editing && (!!inputValue.trim() || !!editing.attachments?.length);
+
+  const saveEdit = async () => {
+    if (!editing || !onSaveEdit || saving || !canSaveEdit) return;
+    const text = inputValue.trim();
+    // Nothing changed: just leave edit mode
+    if (text === (editing.content ?? '').trim()) {
+      onCancelCompose?.();
+      return;
+    }
+    setSaving(true);
+    setEditError(null);
+    try {
+      await onSaveEdit(editing._id, text);
+      onCancelCompose?.();
+    } catch (err: unknown) {
+      setEditError({
+        messageId: editing._id,
+        message: err instanceof Error && err.message ? err.message : 'Không thể sửa tin nhắn',
+      });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSend = () => {
+    if (editing) {
+      void saveEdit();
+      return;
+    }
     const text = inputValue.trim();
     if (!text && selectedFiles.length === 0) return;
-    onSendMessage(text, selectedFiles.map((f) => f.file));
+    onSendMessage(
+      text,
+      selectedFiles.map((f) => f.file),
+      replyTo ?? undefined
+    );
+    if (replyTo) onCancelCompose?.();
     // The message makes its own previews; the composer's are no longer shown
     revokePreviews(selectedFiles);
     setSelection({ conversationId: null, files: [] });
@@ -183,7 +268,32 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         </p>
       )}
       <InlineError message={fileErrorMessage} onDismiss={() => setFileError(null)} className="mb-2" />
-      {selectedFiles.length > 0 && (
+      <InlineError message={editErrorMessage} onDismiss={() => setEditError(null)} className="mb-2" />
+      {(editing || replyTo) && (
+        <div className="mb-2 flex items-center gap-2 pl-3 pr-1 py-1.5 rounded-xl border-l-2 border-accent bg-surface-2">
+          {editing ? (
+            <Pencil className="w-4 h-4 shrink-0 text-accent" aria-hidden="true" />
+          ) : (
+            <Reply className="w-4 h-4 shrink-0 text-accent" aria-hidden="true" />
+          )}
+          <div className="min-w-0 flex-1 text-[12px] leading-snug">
+            <p className="font-semibold text-accent truncate">
+              {editing ? 'Đang sửa tin nhắn' : `Đang trả lời ${nameOf(String(replyTo!.senderId))}`}
+            </p>
+            <p className="text-fg-muted truncate">{quoteOf((editing ?? replyTo)!).preview}</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => onCancelCompose?.()}
+            className="shrink-0 p-2 rounded-lg text-fg-muted hover:text-fg hover:bg-surface"
+            title={editing ? 'Hủy sửa' : 'Hủy trả lời'}
+            aria-label={editing ? 'Hủy sửa' : 'Hủy trả lời'}
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+      {selectedFiles.length > 0 && !editing && (
         <div className="mb-2 flex gap-2 overflow-x-auto pb-1">
           {selectedFiles.map((f, i) => (
             <div
@@ -232,7 +342,8 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         <button
           type="button"
           onClick={() => fileInputRef.current?.click()}
-          className="shrink-0 w-10 h-10 flex items-center justify-center rounded-xl text-fg-muted hover:text-accent hover:bg-accent-soft transition-colors"
+          disabled={!!editing}
+          className="shrink-0 w-10 h-10 flex items-center justify-center rounded-xl text-fg-muted hover:text-accent hover:bg-accent-soft transition-colors disabled:opacity-40 disabled:pointer-events-none"
           title="Đính kèm file"
           aria-label="Đính kèm file"
         >
@@ -264,6 +375,11 @@ export const ChatInput: React.FC<ChatInputProps> = ({
             resizeInput();
           }}
           onKeyDown={(e) => {
+            if (e.key === 'Escape' && (editing || replyTo) && !pickerOpen) {
+              e.preventDefault();
+              onCancelCompose?.();
+              return;
+            }
             if (e.key !== 'Enter' || e.nativeEvent.isComposing) return;
             const sends = enterToSend ? !e.shiftKey : e.ctrlKey || e.metaKey;
             if (sends) {
@@ -279,13 +395,19 @@ export const ChatInput: React.FC<ChatInputProps> = ({
           }}
           onBlur={() => onStopTyping?.()}
           onPaste={(e) => {
-            // Pasted images / files become attachments; plain text pastes as usual
-            if (e.clipboardData.files.length > 0) {
+            // Pasted images / files become attachments; plain text pastes as usual (an edit keeps its files)
+            if (e.clipboardData.files.length > 0 && !editing) {
               e.preventDefault();
               addFiles(e.clipboardData.files);
             }
           }}
-          placeholder={enterToSend ? 'Nhập tin nhắn...' : 'Nhập tin nhắn... (Ctrl+Enter để gửi)'}
+          placeholder={
+            editing
+              ? 'Sửa tin nhắn...'
+              : enterToSend
+                ? 'Nhập tin nhắn...'
+                : 'Nhập tin nhắn... (Ctrl+Enter để gửi)'
+          }
           rows={1}
           aria-label="Nội dung tin nhắn"
           className="flex-1 min-w-0 px-4 py-2.5 bg-surface-2 border border-transparent focus:border-primary/50 rounded-xl text-xs text-fg placeholder:text-fg-muted focus:outline-hidden focus:ring-2 focus:ring-primary/20 transition-all disabled:opacity-60 resize-none overflow-y-auto"
@@ -294,12 +416,12 @@ export const ChatInput: React.FC<ChatInputProps> = ({
         <button
           type="button"
           onClick={handleSend}
-          disabled={!inputValue.trim() && selectedFiles.length === 0}
+          disabled={editing ? !canSaveEdit || saving : !inputValue.trim() && selectedFiles.length === 0}
           className="shrink-0 w-10 h-10 flex items-center justify-center rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-40 disabled:cursor-not-allowed text-on-primary transition-colors"
-          title="Gửi tin nhắn"
-          aria-label="Gửi tin nhắn"
+          title={editing ? 'Lưu tin nhắn' : 'Gửi tin nhắn'}
+          aria-label={editing ? 'Lưu tin nhắn' : 'Gửi tin nhắn'}
         >
-          <Send className="w-4 h-4" aria-hidden="true" />
+          {editing ? <Check className="w-4 h-4" aria-hidden="true" /> : <Send className="w-4 h-4" aria-hidden="true" />}
         </button>
       </div>
     </div>
