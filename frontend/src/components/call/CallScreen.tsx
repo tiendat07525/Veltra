@@ -1,7 +1,8 @@
 'use client';
 
-import React, { useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Phone, PhoneOff, Video, VideoOff, Volume2 } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Mic, MicOff, Phone, PhoneOff, Settings2, SwitchCamera, Video, VideoOff, Volume2 } from 'lucide-react';
+import { CallDevicePanel } from './CallDevicePanel';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { formatCallDuration, mediaLabel } from '@/lib/call-format';
 import type { CallView } from '@/hooks/use-call';
@@ -14,7 +15,13 @@ interface CallScreenProps {
   onResume: () => void;
   onToggleMic: () => void;
   onToggleCamera: () => void;
+  // "Thiết bị" / "Đổi camera" (use-call): reject with the text to show
+  onSwitchMic?: (deviceId: string) => Promise<void>;
+  onSwitchCamera?: (deviceId: string) => Promise<void>;
+  onFlipCamera?: () => Promise<void>;
 }
+
+type SinkAudio = HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
 
 // Seconds since `from` (local clock), updated every second
 function CallTimer({ from }: { from: number }) {
@@ -45,10 +52,22 @@ const statusText = (view: CallView): string | null => {
   }
 };
 
-// The other side's audio; a blocked autoplay (page reloaded without a click) needs one tap
-function RemoteAudio({ stream }: { stream: MediaStream | null }) {
-  const ref = useRef<HTMLAudioElement>(null);
+// The other side's audio, on the chosen speaker; a blocked autoplay (page reloaded without a
+// click) needs one tap
+function RemoteAudio({
+  stream,
+  audioRef: ref,
+  sinkId,
+}: {
+  stream: MediaStream | null;
+  audioRef: React.RefObject<SinkAudio | null>;
+  sinkId: string | null;
+}) {
   const [blocked, setBlocked] = useState(false);
+  // A new element (the layout changed) plays on the speaker picked before
+  useEffect(() => {
+    if (sinkId) void ref.current?.setSinkId?.(sinkId).catch(() => undefined);
+  }, [ref, sinkId]);
   useEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -59,7 +78,7 @@ function RemoteAudio({ stream }: { stream: MediaStream | null }) {
         () => setBlocked(true)
       );
     }
-  }, [stream]);
+  }, [ref, stream]);
   return (
     <>
       <audio ref={ref} autoPlay className="hidden" />
@@ -107,8 +126,42 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   onResume,
   onToggleMic,
   onToggleCamera,
+  onSwitchMic,
+  onSwitchCamera,
+  onFlipCamera,
 }) => {
   const name = view.peer.displayName || view.peer.username;
+  const audioRef = useRef<SinkAudio>(null);
+  const [devicesOpen, setDevicesOpen] = useState(false);
+  // Speaker picked for this call (sound only: nothing is sent)
+  const [speakerId, setSpeakerId] = useState<string | null>(null);
+  const [flipping, setFlipping] = useState(false);
+  const [flipError, setFlipError] = useState<string | null>(null);
+  const closeDevices = useCallback(() => setDevicesOpen(false), []);
+
+  const pickSpeaker = async (deviceId: string) => {
+    const el = audioRef.current;
+    if (!el?.setSinkId) throw new Error('Trình duyệt này không chọn được loa');
+    try {
+      await el.setSinkId(deviceId);
+    } catch {
+      throw new Error('Không chuyển được sang loa này');
+    }
+    setSpeakerId(deviceId);
+  };
+
+  const flip = async () => {
+    if (!onFlipCamera || flipping) return;
+    setFlipping(true);
+    setFlipError(null);
+    try {
+      await onFlipCamera();
+    } catch (err: unknown) {
+      setFlipError(err instanceof Error && err.message ? err.message : 'Không đổi được camera');
+    } finally {
+      setFlipping(false);
+    }
+  };
 
   if (view.phase === 'resumable') {
     return (
@@ -158,9 +211,20 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     </p>
   );
   const hangUpLabel = view.phase === 'outgoing' || view.phase === 'preparing' ? 'Hủy cuộc gọi' : 'Kết thúc cuộc gọi';
+  // Devices can be changed once mine are open: ringing out and in the call
+  const canPickDevices = (inCall || view.phase === 'outgoing') && !!view.localStream && !!onSwitchMic;
+  const cameraTrack = hasVideo(view.localStream);
+  const canFlip = isVideo && canPickDevices && cameraTrack && view.devices.cameras.length >= 2 && !!onFlipCamera;
+  // Front camera (or unknown) mirrored like a mirror; the back camera shows the scene as it is
+  const mirrored = view.cameraFacing !== 'environment';
+  const deviceNote = (view.notice || flipError) && (
+    <p className="mt-2 text-xs text-amber-300">{flipError ?? view.notice}</p>
+  );
 
   const controls = (
-    <div className="flex items-center gap-6 sm:gap-8">
+    // relative: the device panel is centred over the whole row (the ⚙ button sits right of centre),
+    // so it stays inside a phone screen
+    <div className="relative flex items-center gap-4 sm:gap-8">
       <button
         type="button"
         onClick={onToggleMic}
@@ -184,6 +248,46 @@ export const CallScreen: React.FC<CallScreenProps> = ({
         >
           {view.cameraOff ? <VideoOff className="w-6 h-6" /> : <Video className="w-6 h-6" />}
         </button>
+      )}
+      {canFlip && (
+        <button
+          type="button"
+          onClick={() => void flip()}
+          disabled={flipping}
+          className={`${roundButton} bg-white/15 hover:bg-white/25 disabled:opacity-40`}
+          aria-label="Đổi camera"
+          title="Đổi camera"
+        >
+          <SwitchCamera className="w-6 h-6" />
+        </button>
+      )}
+      {canPickDevices && (
+        <div>
+          <button
+            type="button"
+            data-device-toggle
+            onClick={() => setDevicesOpen((open) => !open)}
+            className={`${roundButton} ${devicesOpen ? 'bg-white text-[#0f1020]' : 'bg-white/15 hover:bg-white/25'}`}
+            aria-label="Thiết bị"
+            aria-expanded={devicesOpen}
+            title="Thiết bị"
+          >
+            <Settings2 className="w-6 h-6" />
+          </button>
+          {devicesOpen && (
+            <CallDevicePanel
+              devices={view.devices}
+              micId={view.micId}
+              cameraId={view.cameraId}
+              speakerId={speakerId}
+              showCamera={isVideo && cameraTrack}
+              onMic={onSwitchMic!}
+              onCamera={onSwitchCamera ?? (() => Promise.resolve())}
+              onSpeaker={pickSpeaker}
+              onClose={closeDevices}
+            />
+          )}
+        </div>
       )}
       <button
         type="button"
@@ -212,7 +316,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
       >
         {remoteShown && <VideoTile stream={view.remoteStream!} className="absolute inset-0 w-full h-full object-cover" />}
         {localFull && (
-          <VideoTile stream={view.localStream!} mirrored className="absolute inset-0 w-full h-full object-cover opacity-60" />
+          <VideoTile stream={view.localStream!} mirrored={mirrored} className="absolute inset-0 w-full h-full object-cover opacity-60" />
         )}
 
         <div className="absolute inset-x-0 top-0 bg-gradient-to-b from-black/70 to-transparent px-6 pt-8 pb-10 flex flex-col items-center text-center">
@@ -232,14 +336,14 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             </p>
           )}
           {remoteMicNote}
-          {view.notice && <p className="mt-2 text-xs text-amber-300">{view.notice}</p>}
-          <RemoteAudio stream={view.remoteStream} />
+          {deviceNote}
+          <RemoteAudio stream={view.remoteStream} audioRef={audioRef} sinkId={speakerId} />
         </div>
 
         {!localFull && (
           <div className="absolute right-3 bottom-32 w-28 h-40 sm:w-40 sm:h-56 rounded-xl overflow-hidden bg-[#14162a] ring-1 ring-white/20 shadow-lg flex items-center justify-center">
             {localShown ? (
-              <VideoTile stream={view.localStream!} mirrored className="w-full h-full object-cover" />
+              <VideoTile stream={view.localStream!} mirrored={mirrored} className="w-full h-full object-cover" />
             ) : (
               <VideoOff className="w-6 h-6 text-white/60" aria-label="Camera của bạn đang tắt" />
             )}
@@ -269,7 +373,8 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           {statusLine}
         </p>
         {remoteMicNote}
-        <RemoteAudio stream={view.remoteStream} />
+        {view.phase !== 'ended' && deviceNote}
+        <RemoteAudio stream={view.remoteStream} audioRef={audioRef} sinkId={speakerId} />
       </div>
 
       {view.phase === 'incoming' ? (

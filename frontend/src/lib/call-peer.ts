@@ -85,6 +85,18 @@ export class CallPeer {
     }
   }
 
+  /**
+   * Sends `track` in place of the one of the same kind on the current connection (another
+   * microphone / camera), without a new negotiation. Connections made later take their tracks
+   * from `localStream`, which the caller updates. No connection yet / nothing of that kind: nothing.
+   */
+  async replaceTrack(track: MediaStreamTrack): Promise<void> {
+    const pc = this.pc;
+    if (!pc || this.closed) return;
+    const sender = pc.getSenders().find((s) => s.track?.kind === track.kind);
+    if (sender) await sender.replaceTrack(track);
+  }
+
   close(): void {
     this.closed = true;
     this.pc?.close();

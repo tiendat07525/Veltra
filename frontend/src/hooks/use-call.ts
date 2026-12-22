@@ -5,6 +5,16 @@ import { socketService } from '@/services/socket/socket.service';
 import { callService } from '@/services/api/call.service';
 import { apiErrorText } from '@/lib/api-error';
 import { CallPeer } from '@/lib/call-peer';
+import {
+  CallDevices,
+  CameraFacing,
+  NO_DEVICES,
+  deviceErrorText,
+  listCallDevices,
+  nextCamera,
+  trackDeviceId,
+  trackFacing,
+} from '@/lib/call-devices';
 import { callStartedAt, describeCallEnd, mediaLabel } from '@/lib/call-format';
 import { CallTone, startCallTone } from '@/lib/call-tones';
 import { UserSettings } from '@/types/settings';
@@ -63,7 +73,16 @@ export interface CallView {
   notice: string | null;
   localStream: MediaStream | null;
   remoteStream: MediaStream | null;
+  // Devices that can be picked during the call ("Thiết bị"), refreshed on `devicechange`
+  devices: CallDevices;
+  // The microphone / camera in use (deviceId), and which way the camera faces (mirroring)
+  micId: string | null;
+  cameraId: string | null;
+  cameraFacing: CameraFacing | null;
 }
+
+// View fields before any media is open
+const NO_MEDIA = { devices: NO_DEVICES, micId: null, cameraId: null, cameraFacing: null } as const;
 
 interface Session {
   call: CallInfo;
@@ -95,7 +114,8 @@ export const mediaErrorText = (err: unknown): string => {
 };
 
 const AUDIO: MediaTrackConstraints = { echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-const VIDEO: MediaTrackConstraints = { facingMode: 'user', width: { ideal: 1280 }, height: { ideal: 720 } };
+const VIDEO_SIZE: MediaTrackConstraints = { width: { ideal: 1280 }, height: { ideal: 720 } };
+const VIDEO: MediaTrackConstraints = { facingMode: 'user', ...VIDEO_SIZE };
 
 // The microphone, plus the camera for a video call. A camera that cannot be opened (none, refused,
 // in use) does not stop the call: it goes on with sound only (`cameraFailed`).
@@ -114,14 +134,38 @@ async function openMedia(media: CallMedia): Promise<{ stream: MediaStream; camer
   return { stream, cameraFailed: media === 'video' };
 }
 
+// The devices behind a stream's tracks
+const trackFields = (stream: MediaStream) => ({
+  micId: trackDeviceId(stream.getAudioTracks()[0]),
+  cameraId: trackDeviceId(stream.getVideoTracks()[0]),
+  cameraFacing: trackFacing(stream.getVideoTracks()[0]),
+});
+
 // View fields for freshly opened media
 const mediaFields = ({ stream, cameraFailed }: { stream: MediaStream; cameraFailed: boolean }) => ({
   localStream: stream,
   cameraOff: stream.getVideoTracks().length === 0,
   notice: cameraFailed ? 'Không mở được camera, cuộc gọi chỉ có tiếng' : null,
+  ...trackFields(stream),
 });
 
 const stopStream = (stream: MediaStream | null | undefined) => stream?.getTracks().forEach((t) => t.stop());
+
+// One microphone or camera track
+async function openTrack(kind: 'audio' | 'video', constraints: MediaTrackConstraints): Promise<MediaStreamTrack> {
+  if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+    throw Object.assign(new Error('unsupported'), { name: 'Unsupported' });
+  }
+  const stream = await navigator.mediaDevices.getUserMedia(
+    kind === 'audio' ? { audio: constraints, video: false } : { audio: false, video: constraints }
+  );
+  const track = kind === 'audio' ? stream.getAudioTracks()[0] : stream.getVideoTracks()[0];
+  stream.getTracks().forEach((t) => t !== track && t.stop());
+  if (!track) throw Object.assign(new Error('none'), { name: 'NotFoundError' });
+  return track;
+}
+
+const errorName = (err: unknown) => (err as { name?: string })?.name;
 
 /**
  * 1-1 calls (message_logic.md §9). Mounted once (VeltraClientApp). REST starts / answers / ends
@@ -255,6 +299,142 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     [finish, renegotiate, sendState]
   );
 
+  // ── devices ("Thiết bị", "Đổi camera", a device unplugged) ──────────────────────────────
+  const refreshDevices = useCallback(async () => {
+    if (!sessionRef.current) return;
+    const devices = await listCallDevices();
+    if (sessionRef.current) patchView({ devices });
+  }, [patchView]);
+
+  // One switch at a time: two quick picks never hold two devices open
+  const deviceQueueRef = useRef<Promise<unknown>>(Promise.resolve());
+  const queueDevice = useCallback(<T>(work: () => Promise<T>): Promise<T> => {
+    const next = deviceQueueRef.current.then(work, work);
+    deviceQueueRef.current = next.catch(() => undefined);
+    return next;
+  }, []);
+
+  const onTrackEndedRef = useRef<(session: Session, track: MediaStreamTrack) => void>(() => undefined);
+  const watchTrack = useCallback((session: Session, track: MediaStreamTrack) => {
+    track.addEventListener('ended', () => onTrackEndedRef.current(session, track));
+  }, []);
+
+  // Puts `track` in place of the session's track of that kind: sent on the current connection,
+  // kept in the stream for later ones; my mute / camera-off state carries over
+  const installTrack = useCallback(
+    async (session: Session, track: MediaStreamTrack) => {
+      const v = viewRef.current;
+      track.enabled = track.kind === 'audio' ? !v?.micMuted : !v?.cameraOff;
+      await session.peer.replaceTrack(track);
+      const old = track.kind === 'audio' ? session.stream.getAudioTracks() : session.stream.getVideoTracks();
+      for (const t of old) {
+        session.stream.removeTrack(t);
+        t.stop();
+      }
+      session.stream.addTrack(track);
+      watchTrack(session, track);
+      // A new stream object, so the preview picks the new camera up
+      patchView({ localStream: new MediaStream(session.stream.getTracks()), ...trackFields(session.stream) });
+    },
+    [patchView, watchTrack]
+  );
+
+  /**
+   * Opens another microphone / camera and sends it instead of the current one. If it cannot be
+   * opened, the current one stays and the promise rejects with a Vietnamese text. Phones that open
+   * one camera at a time (NotReadableError) get the current camera closed and one more try; if
+   * that fails too, the previous camera is opened again.
+   */
+  const switchTo = useCallback(
+    (kind: 'audio' | 'video', constraints: MediaTrackConstraints) =>
+      queueDevice(async () => {
+        const session = sessionRef.current;
+        if (!session) return;
+        const what = kind === 'audio' ? 'mic' : 'camera';
+        const current = kind === 'audio' ? session.stream.getAudioTracks()[0] : session.stream.getVideoTracks()[0];
+        if (kind === 'video' && !current) throw new Error('Cuộc gọi này không có camera');
+        let track: MediaStreamTrack;
+        try {
+          track = await openTrack(kind, constraints);
+        } catch (err: unknown) {
+          if (kind !== 'video' || errorName(err) !== 'NotReadableError' || sessionRef.current !== session) {
+            throw new Error(deviceErrorText(err, what), { cause: err });
+          }
+          const previous = trackDeviceId(current);
+          current.stop();
+          try {
+            track = await openTrack('video', constraints);
+          } catch (again: unknown) {
+            try {
+              const back = await openTrack('video', previous ? { ...VIDEO_SIZE, deviceId: { exact: previous } } : VIDEO);
+              if (sessionRef.current === session) await installTrack(session, back);
+              else back.stop();
+            } catch {
+              if (sessionRef.current === session) {
+                patchView({ cameraOff: true, notice: 'Không mở lại được camera' });
+                sendState();
+              }
+            }
+            throw new Error(deviceErrorText(again, what), { cause: again });
+          }
+        }
+        if (sessionRef.current !== session) {
+          track.stop();
+          return;
+        }
+        try {
+          await installTrack(session, track);
+        } catch {
+          track.stop();
+          throw new Error(kind === 'audio' ? 'Không đổi được micro' : 'Không đổi được camera');
+        }
+      }),
+    [installTrack, patchView, queueDevice, sendState]
+  );
+
+  // A device in use was unplugged (its track ended): carry on with the default one
+  useEffect(() => {
+    onTrackEndedRef.current = (session, track) => {
+      if (sessionRef.current !== session || !session.stream.getTracks().includes(track)) return;
+      const kind = track.kind === 'audio' ? 'audio' : 'video';
+      void queueDevice(async () => {
+        if (sessionRef.current !== session || !session.stream.getTracks().includes(track)) return;
+        try {
+          const fresh = await openTrack(kind, kind === 'audio' ? AUDIO : VIDEO);
+          if (sessionRef.current !== session) {
+            fresh.stop();
+            return;
+          }
+          await installTrack(session, fresh);
+          patchView({
+            notice:
+              kind === 'audio'
+                ? 'Micro đã bị ngắt, đã chuyển sang micro mặc định'
+                : 'Camera đã bị ngắt, đã chuyển sang camera mặc định',
+          });
+        } catch {
+          if (sessionRef.current !== session) return;
+          if (kind === 'audio') {
+            patchView({ notice: 'Mất micro, người kia không nghe thấy bạn' });
+          } else {
+            patchView({ cameraOff: true, notice: 'Camera đã bị ngắt' });
+            sendState();
+          }
+        }
+        void refreshDevices();
+      });
+    };
+  }, [installTrack, patchView, queueDevice, refreshDevices, sendState]);
+
+  // Devices plugged in / out: the lists follow
+  useEffect(() => {
+    const mediaDevices = typeof navigator !== 'undefined' ? navigator.mediaDevices : undefined;
+    if (!enabled || !mediaDevices?.addEventListener) return;
+    const onChange = () => void refreshDevices();
+    mediaDevices.addEventListener('devicechange', onChange);
+    return () => mediaDevices.removeEventListener('devicechange', onChange);
+  }, [enabled, refreshDevices]);
+
   // From here on this tab carries the call
   const begin = useCallback(
     (call: CallInfo, role: CallRole, iceServers: CallIceServer[], stream: MediaStream) => {
@@ -299,9 +479,11 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         lastRestartAt: 0,
       };
       sessionRef.current = session;
+      stream.getTracks().forEach((track) => watchTrack(session, track));
+      void refreshDevices();
       void join(true);
     },
-    [join, patchView, renegotiate, sendSignal, setView, stopTone]
+    [join, patchView, refreshDevices, renegotiate, sendSignal, setView, stopTone, watchTrack]
   );
 
   const showIncoming = useCallback(
@@ -323,6 +505,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         notice: null,
         localStream: null,
         remoteStream: null,
+        ...NO_MEDIA,
       });
       playTone('ring', call.conversationId);
       // System notification while the tab is hidden (same settings as messages)
@@ -481,6 +664,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
           notice: null,
           localStream: null,
           remoteStream: null,
+          ...NO_MEDIA,
         });
       })
       .catch(() => undefined);
@@ -526,6 +710,7 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         notice: null,
         localStream: null,
         remoteStream: null,
+        ...NO_MEDIA,
       });
       let opened: Awaited<ReturnType<typeof openMedia>>;
       try {
@@ -696,6 +881,36 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     sendState();
   }, [patchView, sendState]);
 
+  // "Thiết bị": reject with the text to show in the panel
+  const switchMic = useCallback(
+    (deviceId: string) => switchTo('audio', { ...AUDIO, deviceId: { exact: deviceId } }),
+    [switchTo]
+  );
+  const switchCamera = useCallback(
+    (deviceId: string) => switchTo('video', { ...VIDEO_SIZE, deviceId: { exact: deviceId } }),
+    [switchTo]
+  );
+  // "Đổi camera": front ↔ back on phones, the next camera elsewhere
+  const flipCamera = useCallback(async () => {
+    const v = viewRef.current;
+    const next = v ? nextCamera(v.devices.cameras, v.cameraId, v.cameraFacing) : null;
+    if (!v || !next) return;
+    if ('deviceId' in next) {
+      await switchTo('video', { ...VIDEO_SIZE, deviceId: { exact: next.deviceId } });
+      return;
+    }
+    try {
+      await switchTo('video', { ...VIDEO_SIZE, facingMode: { exact: next.facingMode } });
+    } catch (err: unknown) {
+      // A computer whose built-in camera reports a facing (Chrome on some Windows laptops) has no
+      // camera facing the other way: take the next camera in the list instead
+      const cause = errorName(err instanceof Error ? err.cause : undefined);
+      const other = nextCamera(v.devices.cameras, v.cameraId, null);
+      if ((cause !== 'OverconstrainedError' && cause !== 'NotFoundError') || !other || !('deviceId' in other)) throw err;
+      await switchTo('video', { ...VIDEO_SIZE, deviceId: { exact: other.deviceId } });
+    }
+  }, [switchTo]);
+
   return {
     view,
     // A call of mine is on screen (start buttons are disabled)
@@ -707,5 +922,8 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
     resume,
     toggleMic,
     toggleCamera,
+    switchMic,
+    switchCamera,
+    flipCamera,
   };
 }

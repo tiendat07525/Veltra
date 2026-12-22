@@ -274,6 +274,9 @@ export function VeltraClientApp() {
           onResume={() => void call.resume()}
           onToggleMic={call.toggleMic}
           onToggleCamera={call.toggleCamera}
+          onSwitchMic={call.switchMic}
+          onSwitchCamera={call.switchCamera}
+          onFlipCamera={call.flipCamera}
         />
       )}
     </div>

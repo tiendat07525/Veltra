@@ -28,6 +28,10 @@ const view = (over: Partial<CallView> = {}): CallView => ({
   notice: null,
   localStream: fakeStream(true),
   remoteStream: fakeStream(true),
+  devices: { mics: [], cameras: [], speakers: [] },
+  micId: null,
+  cameraId: null,
+  cameraFacing: null,
   ...over,
 });
 
