@@ -1,3 +1,5 @@
+import { CaptchaService } from '../src/auth/captcha.service';
+import { EmailVerificationService } from '../src/auth/email-verification.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import { AuthService } from '../src/auth/auth.service';
 import { UsersService } from 'src/users/users.service';
@@ -13,6 +15,11 @@ import * as bcrypt from 'bcrypt';
 import { TwoFactorService } from '../src/auth/two-factor/two-factor.service';
 import { AttemptLimitService } from '../src/auth/attempt-limit.service';
 import { fakeAttemptLimit } from './helpers/attempt-limit';
+
+const mockCaptcha = { verify: jest.fn().mockResolvedValue(undefined) };
+const mockEmailVerification = {
+  sendAfterRegister: jest.fn().mockResolvedValue(true),
+};
 
 describe('AuthService (Security & Registration)', () => {
   let service: AuthService;
@@ -70,6 +77,8 @@ describe('AuthService (Security & Registration)', () => {
         },
         { provide: TwoFactorService, useValue: mockTwoFactorService },
         { provide: AttemptLimitService, useValue: fakeAttemptLimit() },
+        { provide: CaptchaService, useValue: mockCaptcha },
+        { provide: EmailVerificationService, useValue: mockEmailVerification },
       ],
     }).compile();
 

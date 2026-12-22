@@ -12,7 +12,7 @@ export class UsersController {
 
   @Get('profile')
   async getProfile(@Req() req: AuthenticatedRequest) {
-    return this.userService.findOne(req.user.id);
+    return this.userService.findOwnProfile(req.user.id);
   }
 
   @Get()

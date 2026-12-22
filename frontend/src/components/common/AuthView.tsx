@@ -1,8 +1,13 @@
 'use client';
 
 import React, { useState } from 'react';
-import { Radio, Mail, Lock, User, ArrowRight, ArrowLeft, ShieldCheck, KeyRound, Loader2, CheckCircle2 } from 'lucide-react';
+import { Radio, Mail, Lock, User, ArrowRight, ShieldCheck, Loader2, CheckCircle2 } from 'lucide-react';
 import { authService } from '@/services/api/auth.service';
+import { GoogleSignup, LoginResult, TwoFactorChallenge } from '@/types/auth';
+import { TurnstileWidget, isCaptchaEnabled } from '@/components/auth/TurnstileWidget';
+import { GoogleSignInButton, isGoogleEnabled } from '@/components/auth/GoogleSignInButton';
+import { TwoFactorLoginStep } from '@/components/auth/TwoFactorLoginStep';
+import { GoogleUsernameStep } from '@/components/auth/GoogleUsernameStep';
 import { InlineError } from '@/components/ui/InlineError';
 import { PasswordInput } from '@/components/ui/PasswordInput';
 import { apiErrorText } from '@/lib/api-error';
@@ -29,46 +34,50 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
-  // 2FA step: the challenge from POST /auth/login (5 minutes, 5 attempts)
-  const [challengeToken, setChallengeToken] = useState<string | null>(null);
-  const [code, setCode] = useState('');
+  // 2FA step: the challenge from POST /auth/login or /auth/google (code mailed, 10 minutes)
+  const [challenge, setChallenge] = useState<TwoFactorChallenge | null>(null);
+  // First Google sign-in for a new email: pick a username
+  const [googleSignup, setGoogleSignup] = useState<GoogleSignup | null>(null);
+  // Turnstile: single-use token; bumping captchaReset gets a new one after each submit
+  const [captchaToken, setCaptchaToken] = useState<string | null>(null);
+  const [captchaReset, setCaptchaReset] = useState(0);
+  const step = challenge ? 'code' : googleSignup ? 'google-username' : 'form';
 
   // Register only, shown in red below the fields once something is typed
   const passwordError = mode === 'register' && password ? passwordProblem(password) : null;
   const confirmError =
     mode === 'register' && confirmPassword && confirmPassword !== password ? 'Mật khẩu nhập lại không khớp' : null;
 
-  const backToPassword = (message: string | null = null) => {
-    setChallengeToken(null);
-    setCode('');
+  const backToForm = (message: string | null = null) => {
+    setChallenge(null);
+    setGoogleSignup(null);
     setPassword('');
     setErrorMsg(message);
+    setSuccessMsg(null);
   };
 
-  const handleCodeSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!challengeToken) return;
-    if (!code.trim()) {
-      setErrorMsg('Nhập mã xác thực');
+  // A session, a 2FA challenge or (Google) "pick a username"
+  const handleLoginResult = (result: LoginResult) => {
+    if (result.twoFactorRequired) {
+      setGoogleSignup(null);
+      setChallenge(result);
       return;
     }
+    if (result.googleSignupRequired) {
+      setGoogleSignup(result);
+      return;
+    }
+    onLoginSuccess();
+  };
+
+  const handleGoogleCredential = async (credential: string) => {
     setLoading(true);
     setErrorMsg(null);
+    setSuccessMsg(null);
     try {
-      await authService.loginTwoFactor(challengeToken, code.trim());
-      onLoginSuccess();
+      handleLoginResult(await authService.loginWithGoogle(credential));
     } catch (err: unknown) {
-      const status = (err as { response?: { status?: number } })?.response?.status;
-      const msg = apiErrorText(err, 'Đã xảy ra lỗi. Vui lòng thử lại.');
-      if (status === 429) {
-        setErrorMsg(msg);
-      } else if (status === 401 && msg !== 'Mã xác thực không đúng') {
-        // Challenge expired or too many wrong codes: start again from the password
-        backToPassword(msg);
-      } else {
-        setErrorMsg(msg);
-        setCode('');
-      }
+      setErrorMsg(apiErrorText(err, 'Đăng nhập Google thất bại. Vui lòng thử lại.'));
     } finally {
       setLoading(false);
     }
@@ -76,9 +85,13 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    setLoading(true);
     setErrorMsg(null);
     setSuccessMsg(null);
+    // Checked before sending: the widget usually solves itself within a second or two
+    const needsCaptcha = isCaptchaEnabled() && !captchaToken;
+    const captcha = captchaToken ?? undefined;
+    let sent = false;
+    setLoading(true);
 
     try {
       if (mode === 'login') {
@@ -86,13 +99,14 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
           setErrorMsg('Vui lòng nhập tên đăng nhập và mật khẩu');
           return;
         }
-        const result = await authService.login({ username: username.trim(), password });
-        if (result.twoFactorRequired) {
-          setChallengeToken(result.challengeToken);
-          setCode('');
+        if (needsCaptcha) {
+          setErrorMsg('Vui lòng xác nhận bạn không phải người máy');
           return;
         }
-        onLoginSuccess();
+        sent = true;
+        handleLoginResult(
+          await authService.login({ username: username.trim(), password, captchaToken: captcha })
+        );
       } else {
         if (!username.trim() || !email.trim() || !password.trim()) {
           setErrorMsg('Vui lòng điền đầy đủ thông tin');
@@ -105,13 +119,23 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
         }
         // Already in red below the fields (both are required, so something is typed)
         if (passwordError || confirmError) return;
-        await authService.register({
+        if (needsCaptcha) {
+          setErrorMsg('Vui lòng xác nhận bạn không phải người máy');
+          return;
+        }
+        sent = true;
+        const result = await authService.register({
           username: username.trim(),
           email: email.trim(),
           password,
+          captchaToken: captcha,
         });
-        // After register, user needs to login
-        setSuccessMsg('Đăng ký thành công! Vui lòng đăng nhập.');
+        // After register, user needs to login; the link in the mail verifies the email
+        setSuccessMsg(
+          result.emailVerificationSent
+            ? `Đăng ký thành công! Đã gửi email xác thực tới ${email.trim()}. Vui lòng đăng nhập.`
+            : 'Đăng ký thành công! Vui lòng đăng nhập. Chưa gửi được email xác thực, bạn có thể gửi lại sau khi đăng nhập.'
+        );
         setMode('login');
         setPassword('');
         setConfirmPassword('');
@@ -120,7 +144,16 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
       setErrorMsg(apiErrorText(err, 'Đã xảy ra lỗi. Vui lòng thử lại.'));
     } finally {
       setLoading(false);
+      // The token was used up by the server (whatever the answer)
+      if (sent && isCaptchaEnabled()) setCaptchaReset((n) => n + 1);
     }
+  };
+
+  const switchMode = (next: 'login' | 'register') => {
+    setMode(next);
+    setErrorMsg(null);
+    setSuccessMsg(null);
+    setConfirmPassword('');
   };
 
   return (
@@ -134,27 +167,24 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
           </div>
           <h1 className="text-2xl font-black tracking-tight text-fg">VELTRA</h1>
           <p className="text-sm text-fg-muted mt-1">
-            {challengeToken
+            {step === 'code'
               ? 'Xác thực 2 bước'
-              : mode === 'login'
+              : step === 'google-username'
+                ? 'Tạo tài khoản bằng Google'
+                : mode === 'login'
                 ? 'Chào mừng trở lại. Đăng nhập để tiếp tục.'
                 : 'Tạo tài khoản để bắt đầu trò chuyện.'}
           </p>
         </div>
 
         {/* Tab Switch */}
-        {!challengeToken && (
+        {step === 'form' && (
         <div className="grid grid-cols-2 p-1 bg-surface-2 rounded-xl mb-6 text-sm font-semibold" role="tablist" aria-label="Đăng nhập hoặc đăng ký">
           <button
             type="button"
             role="tab"
             aria-selected={mode === 'login'}
-            onClick={() => {
-              setMode('login');
-              setErrorMsg(null);
-              setSuccessMsg(null);
-              setConfirmPassword('');
-            }}
+            onClick={() => switchMode('login')}
             className={`min-h-9 rounded-lg transition-colors ${
               mode === 'login' ? 'bg-surface text-accent shadow-xs' : 'text-fg-muted hover:text-fg'
             }`}
@@ -165,12 +195,7 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
             type="button"
             role="tab"
             aria-selected={mode === 'register'}
-            onClick={() => {
-              setMode('register');
-              setErrorMsg(null);
-              setSuccessMsg(null);
-              setConfirmPassword('');
-            }}
+            onClick={() => switchMode('register')}
             className={`min-h-9 rounded-lg transition-colors ${
               mode === 'register' ? 'bg-surface text-accent shadow-xs' : 'text-fg-muted hover:text-fg'
             }`}
@@ -192,58 +217,24 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
           </div>
         )}
 
-        {/* 2FA step */}
-        {challengeToken && (
-          <form onSubmit={handleCodeSubmit} className="space-y-4">
-            <div>
-              <label htmlFor="two-factor-code" className="block text-xs font-semibold text-fg mb-1.5">
-                Mã xác thực
-              </label>
-              <div className="relative">
-                <KeyRound className="w-4 h-4 text-fg-muted absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" aria-hidden="true" />
-                <input
-                  id="two-factor-code"
-                  type="text"
-                  inputMode="text"
-                  value={code}
-                  onChange={(e) => setCode(e.target.value)}
-                  aria-describedby="two-factor-hint"
-                  className="w-full min-h-11 pl-9 pr-3 py-2.5 bg-surface-2 border border-line rounded-xl text-sm text-fg placeholder:text-fg-muted focus:outline-hidden focus:border-primary focus:ring-2 focus:ring-primary/20 disabled:opacity-60 tracking-widest"
-                  placeholder="123456"
-                  maxLength={20}
-                  disabled={loading}
-                  autoFocus
-                  autoComplete="one-time-code"
-                  spellCheck={false}
-                />
-              </div>
-              <p id="two-factor-hint" className="mt-1.5 text-xs text-fg-muted">
-                Nhập mã 6 số trong ứng dụng xác thực, hoặc một mã dự phòng (xxxxx-xxxxx).
-              </p>
-            </div>
+        {/* 2FA step: code mailed to the account */}
+        {challenge && (
+          <TwoFactorLoginStep
+            key={challenge.challengeToken}
+            challenge={challenge}
+            onSuccess={onLoginSuccess}
+            onRestart={backToForm}
+          />
+        )}
 
-            <button
-              type="submit"
-              disabled={loading}
-              className="w-full flex items-center justify-center gap-2 min-h-11 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-60 disabled:cursor-not-allowed text-on-primary text-sm font-semibold transition-colors"
-            >
-              {loading ? <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" /> : <ShieldCheck className="w-4 h-4" aria-hidden="true" />}
-              <span>Xác nhận</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => backToPassword()}
-              disabled={loading}
-              className="w-full flex items-center justify-center gap-1.5 min-h-10 rounded-xl text-sm text-fg-muted hover:text-fg hover:bg-surface-2 transition-colors"
-            >
-              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-              Quay lại
-            </button>
-          </form>
+        {/* First Google sign-in: pick a username */}
+        {googleSignup && !challenge && (
+          <GoogleUsernameStep signup={googleSignup} onResult={handleLoginResult} onRestart={backToForm} />
         )}
 
         {/* Form */}
-        {!challengeToken && (
+        {step === 'form' && (
+        <>
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
             <label htmlFor="auth-username" className="block text-xs font-semibold text-fg mb-1.5">
@@ -333,6 +324,14 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
             </div>
           )}
 
+          {/* One widget per form: its token is only valid for that action */}
+          <TurnstileWidget
+            key={mode}
+            action={mode}
+            onToken={setCaptchaToken}
+            resetKey={captchaReset}
+          />
+
           <button
             type="submit"
             disabled={loading}
@@ -351,12 +350,28 @@ export const AuthView: React.FC<AuthViewProps> = ({ initialMode = 'login', onLog
             )}
           </button>
         </form>
+
+        {isGoogleEnabled() && (
+          <div className="mt-5 space-y-4">
+            <div className="flex items-center gap-3 text-xs text-fg-muted" aria-hidden="true">
+              <span className="flex-1 h-px bg-line" />
+              hoặc
+              <span className="flex-1 h-px bg-line" />
+            </div>
+            <GoogleSignInButton
+              onCredential={(credential) => void handleGoogleCredential(credential)}
+              text={mode === 'login' ? 'signin_with' : 'signup_with'}
+              disabled={loading}
+            />
+          </div>
+        )}
+        </>
         )}
 
         {/* Footer */}
         <div className="mt-6 flex items-center justify-center gap-1.5 text-xs text-fg-muted text-center">
           <ShieldCheck className="w-4 h-4 shrink-0 text-accent" aria-hidden="true" />
-          <span>Hỗ trợ xác thực 2 bước để bảo vệ tài khoản</span>
+          <span>Hỗ trợ xác thực 2 bước qua email để bảo vệ tài khoản</span>
         </div>
       </div>
       </div>

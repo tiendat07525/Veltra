@@ -2,6 +2,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { UnauthorizedException } from '@nestjs/common';
 import { AuthController } from '../src/auth/auth.controller';
 import { AuthService } from '../src/auth/auth.service';
+import { EmailVerificationService } from '../src/auth/email-verification.service';
+import type { Request } from 'express';
 
 describe('AuthController (Security & Rate Limiting)', () => {
   let controller: AuthController;
@@ -21,6 +23,7 @@ describe('AuthController (Security & Rate Limiting)', () => {
           provide: AuthService,
           useValue: mockAuthService,
         },
+        { provide: EmailVerificationService, useValue: {} },
       ],
     }).compile();
 
@@ -66,9 +69,14 @@ describe('AuthController (Security & Rate Limiting)', () => {
 
       mockAuthService.register.mockResolvedValue(serviceResponse);
 
-      const result = await controller.register(registerDto);
+      const result = await controller.register(registerDto, {
+        ip: '1.2.3.4',
+      } as unknown as Request);
 
-      expect(mockAuthService.register).toHaveBeenCalledWith(registerDto);
+      expect(mockAuthService.register).toHaveBeenCalledWith(
+        registerDto,
+        '1.2.3.4',
+      );
       expect(result).toEqual(serviceResponse);
       const dataRecord = result.data as Record<string, unknown>;
       expect(dataRecord.password).toBeUndefined();

@@ -43,3 +43,13 @@ export function getSocketUrl(): string {
   }
   return getApiBaseUrl();
 }
+
+// Cloudflare Turnstile site key: no key → no captcha widget (the server then has no secret either)
+export function getTurnstileSiteKey(): string {
+  return process.env.NEXT_PUBLIC_TURNSTILE_SITE_KEY?.trim() ?? '';
+}
+
+// Google Identity Services client id: no id → no "Đăng nhập bằng Google" button
+export function getGoogleClientId(): string {
+  return process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID?.trim() ?? '';
+}

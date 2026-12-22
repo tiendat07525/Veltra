@@ -12,14 +12,11 @@ import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from '../jwt-auth.guard';
 import type { AuthenticatedRequest } from '../authenticated-request';
 import { TwoFactorService } from './two-factor.service';
-import {
-  TwoFactorCodeDto,
-  TwoFactorPasswordCodeDto,
-  TwoFactorPasswordDto,
-} from './dto/two-factor.dto';
+import { SendTwoFactorCodeDto, TwoFactorCodeDto } from './dto/two-factor.dto';
 
 const SENSITIVE = { default: { limit: 5, ttl: 60000 } };
 
+// Two-step verification by email code, for the signed-in user (Settings → Bảo mật)
 @Controller('auth/2fa')
 @UseGuards(JwtAuthGuard)
 export class TwoFactorController {
@@ -30,11 +27,19 @@ export class TwoFactorController {
     return this.twoFactorService.status(req.user.id);
   }
 
-  @Post('setup')
+  // Mails a code for turning 2FA on / off or for changing the password
+  @Post('code')
   @HttpCode(HttpStatus.OK)
   @Throttle(SENSITIVE)
-  setup(@Body() dto: TwoFactorPasswordDto, @Req() req: AuthenticatedRequest) {
-    return this.twoFactorService.setup(req.user.id, dto.currentPassword);
+  sendCode(
+    @Body() dto: SendTwoFactorCodeDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.twoFactorService.sendSettingsCode(
+      req.user.id,
+      dto.purpose,
+      dto.currentPassword,
+    );
   }
 
   @Post('enable')
@@ -47,28 +52,7 @@ export class TwoFactorController {
   @Post('disable')
   @HttpCode(HttpStatus.OK)
   @Throttle(SENSITIVE)
-  disable(
-    @Body() dto: TwoFactorPasswordCodeDto,
-    @Req() req: AuthenticatedRequest,
-  ) {
-    return this.twoFactorService.disable(
-      req.user.id,
-      dto.currentPassword,
-      dto.code,
-    );
-  }
-
-  @Post('backup-codes')
-  @HttpCode(HttpStatus.OK)
-  @Throttle(SENSITIVE)
-  regenerateBackupCodes(
-    @Body() dto: TwoFactorPasswordCodeDto,
-    @Req() req: AuthenticatedRequest,
-  ) {
-    return this.twoFactorService.regenerateBackupCodes(
-      req.user.id,
-      dto.currentPassword,
-      dto.code,
-    );
+  disable(@Body() dto: TwoFactorCodeDto, @Req() req: AuthenticatedRequest) {
+    return this.twoFactorService.disable(req.user.id, dto.code);
   }
 }

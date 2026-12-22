@@ -14,7 +14,15 @@ const PUBLIC_ROUTES = [
   'POST /auth/login',
   // Second login step: needs the one-time challenge token from POST /auth/login
   'POST /auth/login/2fa',
+  // A new code for that step: needs the same challenge token
+  'POST /auth/login/2fa/resend',
   'POST /auth/refresh',
+  // The link from the verification mail: needs the single-use token it carries
+  'POST /auth/email/verify',
+  // Sign-in with Google: needs an ID token signed by Google for GOOGLE_CLIENT_ID
+  'POST /auth/google',
+  // New account after that: needs the sign-up token from POST /auth/google
+  'POST /auth/google/register',
   // Liveness for deploy.sh / monitors; reveals only whether MongoDB and Redis answer
   'GET /health',
 ];

@@ -1,9 +1,10 @@
 import { Types } from 'mongoose';
 
 /**
- * In-memory stand-in for the User model, covering only the filters / updates that
- * TwoFactorService uses: equality on (dotted) paths, array contains, $ne, $exists, $lt, $or;
- * updates $set (dotted or whole field), $unset, $pull. Each updateOne is atomic, like MongoDB.
+ * In-memory stand-in for the User model, covering only the filters / updates the auth
+ * services use: equality on (dotted) paths, array contains, $ne, $exists, $lt, $type
+ * ('date' / 'string'), $or; updates $set (dotted or whole field), $unset, $pull; create with
+ * the unique username / email / googleId of the real indexes. Each write is atomic, like MongoDB.
  */
 export type Doc = Record<string, unknown> & { _id: Types.ObjectId };
 type Filter = Record<string, unknown>;
@@ -42,6 +43,16 @@ const matchValue = (actual: unknown, expected: unknown): boolean => {
           return (actual !== undefined) === arg;
         case '$lt':
           return typeof actual === 'number' && actual < (arg as number);
+        case '$type':
+          return arg === 'date'
+            ? actual instanceof Date
+            : arg === 'string'
+              ? typeof actual === 'string'
+              : (() => {
+                  throw new Error(
+                    `fake model: unsupported $type ${String(arg)}`,
+                  );
+                })();
         default:
           throw new Error(`fake model: unsupported operator ${op}`);
       }
@@ -100,12 +111,38 @@ export class FakeUserModel {
     return this.docs.find((d) => String(d._id) === String(id));
   }
 
+  // select() is ignored (every field is returned); awaitable with or without lean()
   private query(doc: Doc | undefined) {
+    const result = () => Promise.resolve(doc ? clone(doc) : null);
     const chain = {
       select: () => chain,
-      lean: () => Promise.resolve(doc ? clone(doc) : null),
+      lean: result,
+      then: (
+        resolve: (value: Doc | null) => unknown,
+        reject?: (err: unknown) => unknown,
+      ) => result().then(resolve, reject),
     };
     return chain;
+  }
+
+  // Same unique keys as the schema: username, email, googleId (when a string)
+  create(fields: Record<string, unknown>) {
+    const doc: Doc = { _id: new Types.ObjectId(), ...clone(fields) };
+    if (typeof doc.username === 'string')
+      doc.username = doc.username.toLowerCase();
+    const clash = this.docs.some(
+      (d) =>
+        d.username === doc.username ||
+        d.email === doc.email ||
+        (typeof doc.googleId === 'string' && d.googleId === doc.googleId),
+    );
+    if (clash) {
+      return Promise.reject(
+        Object.assign(new Error('E11000 duplicate key'), { code: 11000 }),
+      );
+    }
+    this.docs.push(doc);
+    return Promise.resolve(clone(doc));
   }
 
   findById(id: string) {

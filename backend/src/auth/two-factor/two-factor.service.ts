@@ -1,7 +1,8 @@
 import {
   BadRequestException,
+  HttpException,
+  HttpStatus,
   Injectable,
-  Logger,
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
@@ -9,352 +10,421 @@ import { InjectModel } from '@nestjs/mongoose';
 import { Model, Types } from 'mongoose';
 import * as bcrypt from 'bcrypt';
 import * as crypto from 'crypto';
-import { generateSecret, generateURI, verifySync } from 'otplib';
-import { TwoFactor, User, UserDocument } from 'src/users/schemas/user.schema';
+import { User, UserDocument } from 'src/users/schemas/user.schema';
+import { MailService, maskEmail } from 'src/mail/mail.service';
+import { codeMail } from 'src/mail/mail-templates';
 import { SessionService } from '../session.service';
 import { AttemptLimitService } from '../attempt-limit.service';
-import { TwoFactorCryptoService } from './two-factor-crypto.service';
 
-export const TOTP_ISSUER = 'Veltra';
-// ±1 time step (30 s) for clock drift
-export const TOTP_TOLERANCE_SECONDS = 30;
-export const PENDING_SETUP_TTL_MS = 10 * 60 * 1000;
-export const BACKUP_CODE_COUNT = 10;
-export const LOGIN_CHALLENGE_TTL_SECONDS = 5 * 60;
-export const LOGIN_CHALLENGE_MAX_ATTEMPTS = 5;
+export const CODE_TTL_SECONDS = 10 * 60;
+export const CODE_MAX_ATTEMPTS = 5;
+export const RESEND_COOLDOWN_SECONDS = 60;
+// The first mail plus resends, per login challenge
+export const MAX_SENDS = 4;
 
-const TOTP_PATTERN = /^\d{6}$/;
-// Backup codes: 10 base32 chars, shown as xxxxx-xxxxx
-const BACKUP_ALPHABET = 'abcdefghijklmnopqrstuvwxyz234567';
-const BACKUP_PATTERN = /^[a-z2-7]{10}$/;
+const CODE_PATTERN = /^\d{6}$/;
+
+// Codes typed by a signed-in user, one pending code per purpose
+export type SettingsPurpose = 'enable' | 'disable' | 'password';
 
 const sha256 = (value: string) =>
   crypto.createHash('sha256').update(value).digest('hex');
 
-// Spaces / hyphens and case do not matter when typing a code
-const normalizeCode = (code: string) =>
-  code.replace(/[\s-]/g, '').toLowerCase();
+const newCode = () =>
+  crypto.randomInt(0, 1_000_000).toString().padStart(6, '0');
 
-type CodeKind = 'totp' | 'backup';
+// Spaces and hyphens do not matter when typing a code
+const normalizeCode = (code: unknown) =>
+  typeof code === 'string' ? code.replace(/[\s-]/g, '') : '';
+
+const sameHash = (a: string, b: string) => {
+  const x = Buffer.from(a, 'utf8');
+  const y = Buffer.from(b, 'utf8');
+  return x.length === y.length && crypto.timingSafeEqual(x, y);
+};
+
+const challengeKey = (tokenHash: string) => `2fa:challenge:${tokenHash}`;
+const challengeCooldownKey = (tokenHash: string) =>
+  `2fa:challenge-cooldown:${tokenHash}`;
+const settingsKey = (userId: string, purpose: SettingsPurpose) =>
+  `2fa:code:${userId}:${purpose}`;
+const settingsCooldownKey = (userId: string, purpose: SettingsPurpose) =>
+  `2fa:code-cooldown:${userId}:${purpose}`;
+
+const waitError = (seconds: number) =>
+  new HttpException(
+    `Vui lòng đợi ${seconds} giây rồi gửi lại mã`,
+    HttpStatus.TOO_MANY_REQUESTS,
+  );
+
+interface CodeUser {
+  _id: Types.ObjectId;
+  username: string;
+  email: string;
+  password?: string;
+  emailVerifiedAt?: Date;
+  twoFactorEnabledAt?: Date;
+  twoFactor?: { enabled?: boolean; enabledAt?: Date };
+}
+
+// What the client shows after a code was mailed
+export interface CodeSent {
+  message: string;
+  email: string; // masked
+  resendAfter: number; // seconds
+}
 
 /**
- * TOTP two-step verification: setup, enable, disable, backup codes, and the code check used
- * by the two-step login and the password change. Secrets are encrypted at rest; a TOTP code
- * is accepted at most once (lastUsedStep), a backup code exactly once ($pull).
+ * Two-step verification by a 6-digit code sent to the account email: the second login step,
+ * turning it on / off, and the code needed to change the password while it is on.
+ * Codes live in Redis as SHA-256 only (10 min, 5 wrong tries, one mail per 60 s); a code is
+ * accepted once. Users of the removed TOTP 2FA (legacy `twoFactor.enabled`) count as on.
  */
 @Injectable()
 export class TwoFactorService {
-  private readonly logger = new Logger(TwoFactorService.name);
-
   constructor(
     @InjectModel(User.name) private readonly userModel: Model<UserDocument>,
-    private readonly cryptoService: TwoFactorCryptoService,
     private readonly sessionService: SessionService,
     private readonly attemptLimit: AttemptLimitService,
+    private readonly mailService: MailService,
   ) {}
 
-  private async load(userId: string) {
+  private async load(userId: string): Promise<CodeUser> {
     if (!Types.ObjectId.isValid(userId)) {
       throw new BadRequestException('User ID không hợp lệ');
     }
     const user = await this.userModel
       .findById(userId)
-      .select('+password +twoFactor username')
-      .lean<{
-        _id: Types.ObjectId;
-        username: string;
-        password: string;
-        twoFactor?: TwoFactor;
-      }>();
+      .select(
+        '+password +twoFactorEnabledAt +twoFactor username email emailVerifiedAt',
+      )
+      .lean<CodeUser>();
     if (!user) throw new NotFoundException('User không tồn tại');
     return user;
   }
 
-  private async assertPassword(userId: string, hash: string, password: string) {
-    const isMatch = await this.attemptLimit.check(
-      [this.attemptLimit.currentPassword(userId)],
-      () => bcrypt.compare(password, hash),
-    );
-    if (!isMatch) {
-      throw new BadRequestException('Mật khẩu hiện tại không đúng');
-    }
-  }
-
-  // Code typed by a signed-in user (enable, disable, new backup codes)
-  private async assertSettingsCode(
-    userId: string,
-    verify: () => Promise<boolean>,
-  ) {
-    const isValid = await this.attemptLimit.check(
-      [this.attemptLimit.settingsCode(userId)],
-      verify,
-    );
-    if (!isValid) {
-      throw new BadRequestException('Mã xác thực không đúng');
-    }
+  private static enabledAt(user: CodeUser): Date | null {
+    if (user.twoFactorEnabledAt) return user.twoFactorEnabledAt;
+    if (user.twoFactor?.enabled) return user.twoFactor.enabledAt ?? new Date(0);
+    return null;
   }
 
   async isEnabled(userId: string | Types.ObjectId): Promise<boolean> {
     return !!(await this.userModel.exists({
       _id: userId,
-      'twoFactor.enabled': true,
+      $or: [
+        { twoFactorEnabledAt: { $type: 'date' } },
+        { 'twoFactor.enabled': true },
+      ],
     }));
   }
 
   async status(userId: string) {
-    const { twoFactor } = await this.load(userId);
-    const enabled = !!twoFactor?.enabled;
+    const user = await this.load(userId);
+    const enabledAt = TwoFactorService.enabledAt(user);
     return {
-      enabled,
-      enabledAt: enabled ? (twoFactor?.enabledAt ?? null) : null,
-      backupCodesRemaining: enabled ? (twoFactor?.backupCodes?.length ?? 0) : 0,
+      enabled: !!enabledAt,
+      enabledAt: enabledAt && enabledAt.getTime() > 0 ? enabledAt : null,
+      email: maskEmail(user.email),
     };
   }
 
-  // Step 1: a new secret, not active until a code from it is confirmed (enable)
-  async setup(userId: string, currentPassword: string) {
+  // ── Codes for a signed-in user (Settings → Bảo mật) ─────────────────────────────
+
+  /**
+   * Mails a code for `purpose`. The current password is required when the account has one
+   * (an account made with Google may not). 'enable' / 'disable' must match the current state.
+   */
+  async sendSettingsCode(
+    userId: string,
+    purpose: SettingsPurpose,
+    currentPassword?: string,
+  ): Promise<CodeSent> {
     const user = await this.load(userId);
-    await this.assertPassword(userId, user.password, currentPassword);
-    if (user.twoFactor?.enabled) {
+    if (user.password) {
+      if (!currentPassword) {
+        throw new BadRequestException('Cần mật khẩu hiện tại');
+      }
+      const hash = user.password;
+      const isMatch = await this.attemptLimit.check(
+        [this.attemptLimit.currentPassword(userId)],
+        () => bcrypt.compare(currentPassword, hash),
+      );
+      if (!isMatch) {
+        throw new BadRequestException('Mật khẩu hiện tại không đúng');
+      }
+    }
+    const enabled = !!TwoFactorService.enabledAt(user);
+    if (purpose === 'enable' && enabled) {
       throw new BadRequestException('Xác thực 2 bước đang bật');
     }
-    const secret = generateSecret();
-    const pendingSecret = this.cryptoService.encrypt(secret, userId);
-    await this.userModel.updateOne(
-      { _id: user._id, 'twoFactor.enabled': { $ne: true } },
-      {
-        $set: {
-          'twoFactor.pendingSecret': pendingSecret,
-          'twoFactor.pendingCreatedAt': new Date(),
-        },
-      },
-    );
-    return {
-      secret,
-      otpauthUrl: generateURI({
-        issuer: TOTP_ISSUER,
-        label: user.username,
-        secret,
-      }),
-    };
-  }
-
-  // Step 2: the first code proves the app has the secret → enabled, backup codes shown once
-  async enable(userId: string, code: string) {
-    const user = await this.load(userId);
-    const twoFactor = user.twoFactor;
-    if (twoFactor?.enabled) {
-      throw new BadRequestException('Xác thực 2 bước đang bật');
-    }
-    if (
-      !twoFactor?.pendingSecret ||
-      !twoFactor.pendingCreatedAt ||
-      Date.now() - new Date(twoFactor.pendingCreatedAt).getTime() >
-        PENDING_SETUP_TTL_MS
-    ) {
-      throw new BadRequestException(
-        'Phiên thiết lập đã hết hạn, hãy bắt đầu lại',
-      );
-    }
-    const secret = this.cryptoService.decrypt(twoFactor.pendingSecret, userId);
-    const step = this.checkTotp(secret, code);
-    await this.assertSettingsCode(userId, () => Promise.resolve(step !== null));
-
-    const backupCodes = this.generateBackupCodes();
-    const { modifiedCount } = await this.userModel.updateOne(
-      {
-        _id: user._id,
-        'twoFactor.enabled': { $ne: true },
-        'twoFactor.pendingSecret': twoFactor.pendingSecret,
-      },
-      {
-        $set: {
-          twoFactor: {
-            enabled: true,
-            enabledAt: new Date(),
-            secret: this.cryptoService.encrypt(secret, userId),
-            backupCodes: backupCodes.map((c) => sha256(normalizeCode(c))),
-            // Never null here: assertSettingsCode has thrown
-            lastUsedStep: step as number,
-          },
-        },
-      },
-    );
-    if (modifiedCount === 0) {
-      throw new BadRequestException(
-        'Phiên thiết lập đã thay đổi, hãy bắt đầu lại',
-      );
-    }
-    return { backupCodes };
-  }
-
-  async disable(userId: string, currentPassword: string, code: string) {
-    const user = await this.load(userId);
-    await this.assertPassword(userId, user.password, currentPassword);
-    if (!user.twoFactor?.enabled) {
+    if (purpose === 'disable' && !enabled) {
       throw new BadRequestException('Xác thực 2 bước chưa bật');
     }
-    await this.assertSettingsCode(userId, () =>
-      this.verifyCode(userId, code, ['totp', 'backup']),
+
+    const cooldownKey = settingsCooldownKey(userId, purpose);
+    const wait = await this.sessionService.claimCooldown(
+      cooldownKey,
+      RESEND_COOLDOWN_SECONDS,
     );
+    if (wait > 0) throw waitError(wait);
+
+    const code = newCode();
+    const key = settingsKey(userId, purpose);
+    await this.sessionService.putHash(
+      key,
+      { codeHash: sha256(code), attempts: '0' },
+      CODE_TTL_SECONDS,
+    );
+    try {
+      await this.mailService.send(
+        codeMail(
+          user.email,
+          user.username,
+          purpose,
+          code,
+          CODE_TTL_SECONDS / 60,
+        ),
+      );
+    } catch (err: unknown) {
+      await this.sessionService.deleteKey(key);
+      await this.sessionService.releaseCooldown(cooldownKey);
+      throw err;
+    }
+    return {
+      message: `Đã gửi mã tới ${maskEmail(user.email)}`,
+      email: maskEmail(user.email),
+      resendAfter: RESEND_COOLDOWN_SECONDS,
+    };
+  }
+
+  /**
+   * Checks and uses up the pending code for `purpose`. false for a wrong / missing code;
+   * the fifth wrong try drops the code (a new one has to be sent).
+   */
+  async verifySettingsCode(
+    userId: string,
+    purpose: SettingsPurpose,
+    code: string,
+  ): Promise<boolean> {
+    return this.attemptLimit.check(
+      [this.attemptLimit.settingsCode(userId)],
+      () => this.useCode(settingsKey(userId, purpose), code),
+    );
+  }
+
+  async enable(userId: string, code: string) {
+    const user = await this.load(userId);
+    if (TwoFactorService.enabledAt(user)) {
+      throw new BadRequestException('Xác thực 2 bước đang bật');
+    }
+    if (!(await this.verifySettingsCode(userId, 'enable', code))) {
+      throw new BadRequestException('Mã xác thực không đúng hoặc đã hết hạn');
+    }
+    const enabledAt = new Date();
     await this.userModel.updateOne(
       { _id: user._id },
-      { $unset: { twoFactor: '' } },
+      {
+        $set: {
+          twoFactorEnabledAt: enabledAt,
+          // The code reached the inbox: the address is proven too
+          ...(user.emailVerifiedAt ? {} : { emailVerifiedAt: enabledAt }),
+        },
+        $unset: { twoFactor: '' },
+      },
+    );
+    return { enabled: true, enabledAt, email: maskEmail(user.email) };
+  }
+
+  async disable(userId: string, code: string) {
+    const user = await this.load(userId);
+    if (!TwoFactorService.enabledAt(user)) {
+      throw new BadRequestException('Xác thực 2 bước chưa bật');
+    }
+    if (!(await this.verifySettingsCode(userId, 'disable', code))) {
+      throw new BadRequestException('Mã xác thực không đúng hoặc đã hết hạn');
+    }
+    await this.userModel.updateOne(
+      { _id: user._id },
+      { $unset: { twoFactorEnabledAt: '', twoFactor: '' } },
     );
     return { message: 'Đã tắt xác thực 2 bước' };
   }
 
-  // Replaces every backup code; needs a TOTP code (not a backup code)
-  async regenerateBackupCodes(
-    userId: string,
-    currentPassword: string,
-    code: string,
-  ) {
-    const user = await this.load(userId);
-    await this.assertPassword(userId, user.password, currentPassword);
-    if (!user.twoFactor?.enabled) {
-      throw new BadRequestException('Xác thực 2 bước chưa bật');
-    }
-    await this.assertSettingsCode(userId, () =>
-      this.verifyCode(userId, code, ['totp']),
-    );
-    const backupCodes = this.generateBackupCodes();
-    await this.userModel.updateOne(
-      { _id: user._id, 'twoFactor.enabled': true },
-      {
-        $set: {
-          'twoFactor.backupCodes': backupCodes.map((c) =>
-            sha256(normalizeCode(c)),
-          ),
-        },
-      },
-    );
-    return { backupCodes };
-  }
+  // ── Two-step login ───────────────────────────────────────────────────────────
 
   /**
-   * Checks and consumes a code of an enabled user: a TOTP code (6 digits) whose time step is
-   * newer than the last accepted one, or an unused backup code. false for anything else.
+   * After a correct password (or Google sign-in): a one-time challenge for POST /auth/login/2fa
+   * and a code mailed to the account. A mail that cannot be sent drops the challenge (503).
    */
-  async verifyCode(
-    userId: string,
-    code: string,
-    allowed: CodeKind[] = ['totp', 'backup'],
-  ): Promise<boolean> {
-    const normalized = normalizeCode(typeof code === 'string' ? code : '');
-    const _id = new Types.ObjectId(userId);
-
-    if (allowed.includes('totp') && TOTP_PATTERN.test(normalized)) {
-      const user = await this.userModel
-        .findOne({ _id, 'twoFactor.enabled': true })
-        .select('+twoFactor')
-        .lean<{ twoFactor?: TwoFactor }>();
-      const stored = user?.twoFactor;
-      if (!stored?.secret) return false;
-      const secret = this.cryptoService.decrypt(stored.secret, userId);
-      const step = this.checkTotp(secret, normalized, stored.lastUsedStep);
-      if (step === null) return false;
-      // Atomic: two requests with the same code → only one moves lastUsedStep forward
-      const { modifiedCount } = await this.userModel.updateOne(
-        {
-          _id,
-          'twoFactor.enabled': true,
-          $or: [
-            { 'twoFactor.lastUsedStep': { $exists: false } },
-            { 'twoFactor.lastUsedStep': { $lt: step } },
-          ],
-        },
-        { $set: { 'twoFactor.lastUsedStep': step } },
+  async createLoginChallenge(user: {
+    _id: Types.ObjectId;
+    username: string;
+    email: string;
+  }) {
+    const token = crypto.randomBytes(32).toString('hex');
+    const tokenHash = sha256(token);
+    const code = newCode();
+    const key = challengeKey(tokenHash);
+    await this.sessionService.putHash(
+      key,
+      {
+        userId: user._id.toString(),
+        codeHash: sha256(code),
+        attempts: '0',
+        sends: '1',
+      },
+      CODE_TTL_SECONDS,
+    );
+    await this.sessionService.claimCooldown(
+      challengeCooldownKey(tokenHash),
+      RESEND_COOLDOWN_SECONDS,
+    );
+    try {
+      await this.mailService.send(
+        codeMail(
+          user.email,
+          user.username,
+          'login',
+          code,
+          CODE_TTL_SECONDS / 60,
+        ),
       );
-      return modifiedCount === 1;
+    } catch (err: unknown) {
+      await this.sessionService.deleteKey(key);
+      throw err;
     }
-
-    if (allowed.includes('backup') && BACKUP_PATTERN.test(normalized)) {
-      const hash = sha256(normalized);
-      const { modifiedCount } = await this.userModel.updateOne(
-        { _id, 'twoFactor.enabled': true, 'twoFactor.backupCodes': hash },
-        { $pull: { 'twoFactor.backupCodes': hash } },
-      );
-      if (modifiedCount === 1) {
-        this.logger.log(`[2FA] backup code used by ${userId}`);
-      }
-      return modifiedCount === 1;
-    }
-    return false;
+    return {
+      challengeToken: token,
+      email: maskEmail(user.email),
+      resendAfter: RESEND_COOLDOWN_SECONDS,
+    };
   }
 
-  // ── Two-step login ─────────────────────────────────────────────────────────
-
-  // After a correct password: a one-time token for POST /auth/login/2fa (5 min, 5 attempts)
-  async createLoginChallenge(userId: string): Promise<string> {
-    const token = crypto.randomBytes(32).toString('hex');
-    await this.sessionService.createTwoFactorChallenge(
-      sha256(token),
-      userId,
-      LOGIN_CHALLENGE_TTL_SECONDS,
+  // A new code for the same challenge (the previous one stops working); wrong tries are kept
+  async resendLoginCode(token: string): Promise<CodeSent> {
+    const tokenHash = this.tokenHash(token);
+    const key = challengeKey(tokenHash);
+    const challenge = await this.sessionService.getHash(key);
+    if (!challenge?.userId) throw this.expired();
+    if (Number(challenge.sends ?? '1') >= MAX_SENDS) {
+      throw new HttpException(
+        'Đã gửi lại quá nhiều lần, hãy đăng nhập lại',
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    const wait = await this.sessionService.claimCooldown(
+      challengeCooldownKey(tokenHash),
+      RESEND_COOLDOWN_SECONDS,
     );
-    return token;
+    if (wait > 0) throw waitError(wait);
+
+    const user = await this.load(challenge.userId);
+    const code = newCode();
+    const updated = await this.sessionService.updateHash(key, {
+      codeHash: sha256(code),
+      sends: String(Number(challenge.sends ?? '1') + 1),
+    });
+    if (!updated) throw this.expired();
+    try {
+      await this.mailService.send(
+        codeMail(
+          user.email,
+          user.username,
+          'login',
+          code,
+          CODE_TTL_SECONDS / 60,
+        ),
+      );
+    } catch (err: unknown) {
+      // Not sent: the user may try again at once
+      await this.sessionService.releaseCooldown(
+        challengeCooldownKey(tokenHash),
+      );
+      throw err;
+    }
+    return {
+      message: `Đã gửi lại mã tới ${maskEmail(user.email)}`,
+      email: maskEmail(user.email),
+      resendAfter: RESEND_COOLDOWN_SECONDS,
+    };
   }
 
   // Returns the user id once the code is right; the challenge can be completed only once
   async completeLoginChallenge(token: string, code: string): Promise<string> {
-    const expired = new UnauthorizedException(
-      'Phiên xác thực đã hết hạn, hãy đăng nhập lại',
-    );
-    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
-      throw expired;
-    }
-    const tokenHash = sha256(token);
-    const userId =
-      await this.sessionService.getTwoFactorChallengeUserId(tokenHash);
-    if (!userId) throw expired;
+    const tokenHash = this.tokenHash(token);
+    const key = challengeKey(tokenHash);
+    const challenge = await this.sessionService.getHash(key);
+    const userId = challenge?.userId;
+    if (!userId) throw this.expired();
 
     // Per account: a new challenge from another login does not reset it
     const isValid = await this.attemptLimit.check(
       [this.attemptLimit.loginCode(userId)],
-      () => this.verifyCode(userId, code),
+      () => this.matches(challenge.codeHash, code),
     );
     if (!isValid) {
-      const attempts =
-        await this.sessionService.recordTwoFactorChallengeFailure(tokenHash);
-      if (attempts === 0 || attempts >= LOGIN_CHALLENGE_MAX_ATTEMPTS) {
-        await this.sessionService.deleteTwoFactorChallenge(tokenHash);
+      const attempts = await this.sessionService.incrementHashField(
+        key,
+        'attempts',
+      );
+      // The challenge expired meanwhile
+      if (attempts === 0) throw this.expired();
+      if (attempts >= CODE_MAX_ATTEMPTS) {
+        await this.sessionService.deleteKey(key);
         throw new UnauthorizedException(
           'Nhập sai quá nhiều lần, hãy đăng nhập lại',
         );
       }
       throw new UnauthorizedException('Mã xác thực không đúng');
     }
-    if (!(await this.sessionService.deleteTwoFactorChallenge(tokenHash))) {
-      throw expired;
+    if (!(await this.sessionService.deleteKey(key))) {
+      throw this.expired();
     }
+    await this.sessionService.releaseCooldown(challengeCooldownKey(tokenHash));
     await this.attemptLimit.clear(this.attemptLimit.loginCode(userId));
     return userId;
   }
 
-  // Time step of a valid code, or null
-  private checkTotp(
-    secret: string,
-    code: string,
-    afterTimeStep?: number,
-  ): number | null {
-    const normalized = normalizeCode(code ?? '');
-    if (!TOTP_PATTERN.test(normalized)) return null;
-    const result = verifySync({
-      secret,
-      token: normalized,
-      epochTolerance: TOTP_TOLERANCE_SECONDS,
-      ...(afterTimeStep !== undefined ? { afterTimeStep } : {}),
-    });
-    // verifySync is typed for HOTP and TOTP; a TOTP result carries the time step
-    return result.valid && 'timeStep' in result ? result.timeStep : null;
+  // ── helpers ──────────────────────────────────────────────────────────────────
+
+  private expired() {
+    return new UnauthorizedException(
+      'Phiên xác thực đã hết hạn, hãy đăng nhập lại',
+    );
   }
 
-  private generateBackupCodes(): string[] {
-    return Array.from({ length: BACKUP_CODE_COUNT }, () => {
-      const bytes = crypto.randomBytes(10);
-      const chars = Array.from(bytes, (b) => BACKUP_ALPHABET[b & 31]).join('');
-      return `${chars.slice(0, 5)}-${chars.slice(5)}`;
-    });
+  private tokenHash(token: string): string {
+    if (typeof token !== 'string' || !/^[0-9a-f]{64}$/.test(token)) {
+      throw this.expired();
+    }
+    return sha256(token);
+  }
+
+  private matches(
+    codeHash: string | undefined,
+    code: string,
+  ): Promise<boolean> {
+    const normalized = normalizeCode(code);
+    return Promise.resolve(
+      !!codeHash &&
+        CODE_PATTERN.test(normalized) &&
+        sameHash(sha256(normalized), codeHash),
+    );
+  }
+
+  // A settings code: right → deleted (only one caller wins); wrong → counted, dropped at 5
+  private async useCode(key: string, code: string): Promise<boolean> {
+    const stored = await this.sessionService.getHash(key);
+    if (!stored?.codeHash) return false;
+    if (await this.matches(stored.codeHash, code)) {
+      return this.sessionService.deleteKey(key);
+    }
+    const attempts = await this.sessionService.incrementHashField(
+      key,
+      'attempts',
+    );
+    if (attempts >= CODE_MAX_ATTEMPTS) await this.sessionService.deleteKey(key);
+    return false;
   }
 }
