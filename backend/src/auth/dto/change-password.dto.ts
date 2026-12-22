@@ -1,18 +1,20 @@
-import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import { IsOptional, IsString, MaxLength } from 'class-validator';
 import { TWO_FACTOR_CODE_MAX_LENGTH } from '../two-factor/dto/two-factor.dto';
 import { IsNewPassword } from './credential-rules';
 
 export class ChangePasswordDto {
+  // Required when the account has a password (an account made with Google may not)
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
   @MaxLength(100)
-  currentPassword: string;
+  currentPassword?: string;
 
   // Same rule as registration
   @IsNewPassword()
   newPassword: string;
 
-  // Required only when 2FA is on: a TOTP or backup code
+  // The code from POST /auth/2fa/code { purpose: 'password' }: required when 2FA is on, or
+  // when the account has no password yet
   @IsOptional()
   @IsString()
   @MaxLength(TWO_FACTOR_CODE_MAX_LENGTH)

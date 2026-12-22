@@ -9,6 +9,8 @@ import { playNotificationSound } from '@/lib/notification-sound';
 import { previewRingtone } from '@/lib/call-tones';
 import { ChangePasswordForm } from './ChangePasswordForm';
 import { TwoFactorSection } from './TwoFactorSection';
+import { GoogleLinkSection } from './GoogleLinkSection';
+import { CurrentUserProfile } from '@/types/user';
 import { TwoFactorStatus } from '@/types/auth';
 import { InlineError } from '@/components/ui/InlineError';
 
@@ -22,6 +24,10 @@ interface SettingsViewProps {
   onRequestBrowserPermission: () => void;
   // Sign out of this device (the only sign-out entry on mobile, where there is no left rail)
   onLogout: () => void;
+  // hasPassword / googleLinked (Bảo mật); absent fields on an older server = password, no Google
+  currentUser: CurrentUserProfile | null;
+  // Re-reads the profile after a change to how the user signs in
+  onProfileChanged: () => void;
 }
 
 const SECTIONS: { id: Section; label: string; icon: React.ElementType }[] = [
@@ -112,7 +118,11 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   browserPermission,
   onRequestBrowserPermission,
   onLogout,
+  currentUser,
+  onProfileChanged,
 }) => {
+  const hasPassword = currentUser?.hasPassword !== false;
+  const googleLinked = currentUser?.googleLinked === true;
   const [activeSection, setActiveSection] = useState<Section>('appearance');
   const [session, setSession] = useState<CurrentSession | null>(null);
   const [twoFactor, setTwoFactor] = useState<TwoFactorStatus | null>(null);
@@ -379,16 +389,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <TwoFactorSection
                   status={twoFactor}
                   loadFailed={twoFactorLoadFailed}
+                  hasPassword={hasPassword}
                   onChanged={loadTwoFactor}
+                />
+
+                <GoogleLinkSection
+                  googleLinked={googleLinked}
+                  hasPassword={hasPassword}
+                  onChanged={onProfileChanged}
                 />
 
                 <ChangePasswordForm
                   twoFactorEnabled={!!twoFactor?.enabled}
+                  hasPassword={hasPassword}
                   onSuccess={() => {
                     // The session was replaced: show the new one
                     authService.getSession().then(setSession).catch(() => {});
-                    // A backup code may have been used
-                    loadTwoFactor();
+                    // "Đặt mật khẩu": the account has a password now
+                    onProfileChanged();
                   }}
                 />
               </div>

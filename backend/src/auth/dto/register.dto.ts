@@ -1,5 +1,6 @@
 import { IsEmail, IsNotEmpty } from 'class-validator';
 import { IsNewPassword, IsNewUsername } from './credential-rules';
+import { IsCaptchaToken } from './captcha-token';
 
 export class RegisterDto {
   @IsNewUsername()
@@ -11,4 +12,7 @@ export class RegisterDto {
 
   @IsNewPassword()
   password: string;
+
+  @IsCaptchaToken()
+  captchaToken?: string;
 }

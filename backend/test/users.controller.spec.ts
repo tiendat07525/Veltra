@@ -16,6 +16,7 @@ describe('UsersController (Security & Functionality)', () => {
 
   const mockUsersService = {
     findOne: jest.fn(),
+    findOwnProfile: jest.fn(),
     findAll: jest.fn(),
     findPublicProfile: jest.fn(),
     create: jest.fn(),
@@ -62,11 +63,11 @@ describe('UsersController (Security & Functionality)', () => {
         username: 'testuser',
         email: 'test@example.com',
       };
-      mockUsersService.findOne.mockResolvedValue(mockUser);
+      mockUsersService.findOwnProfile.mockResolvedValue(mockUser);
 
       const result = await controller.getProfile(asReq({ id: 'user1' }));
       expect(result).toEqual(mockUser);
-      expect(mockUsersService.findOne).toHaveBeenCalledWith('user1');
+      expect(mockUsersService.findOwnProfile).toHaveBeenCalledWith('user1');
     });
 
     it('should find users via findAll with bounded pagination query', async () => {

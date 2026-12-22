@@ -10,6 +10,8 @@ import { useRouter, usePathname, useSearchParams } from '@/lib/navigation';
 import { MainSidebar, NavTab } from '@/components/layout/MainSidebar';
 import { ChatTab } from '@/components/layout/ChatTab';
 import { ConnectionBanner } from '@/components/layout/ConnectionBanner';
+import { EmailVerifyBanner } from '@/components/layout/EmailVerifyBanner';
+import { authService } from '@/services/api/auth.service';
 import { ContactsView, ContactsTab } from '@/components/contacts/ContactsView';
 import { NotificationsView } from '@/components/common/NotificationsView';
 import { SettingsView } from '@/components/common/SettingsView';
@@ -195,7 +197,9 @@ export function VeltraClientApp() {
   }
 
   return (
-    <div className="flex flex-col md:flex-row h-full w-full bg-app text-fg overflow-hidden select-none font-sans">
+    <div className="flex flex-col h-full w-full bg-app text-fg overflow-hidden font-sans">
+    <EmailVerifyBanner currentUser={chat.currentUser} />
+    <div className="flex flex-col md:flex-row flex-1 min-h-0 w-full overflow-hidden select-none">
       {/* Navigation: left rail on desktop, bottom bar on mobile (hidden while a conversation is open) */}
       <MainSidebar
         currentUser={chat.currentUser}
@@ -256,6 +260,13 @@ export function VeltraClientApp() {
             browserPermission={browserNotifications.permission}
             onRequestBrowserPermission={browserNotifications.requestPermission}
             onLogout={logout}
+            currentUser={chat.currentUser}
+            onProfileChanged={() => {
+              authService
+                .getCurrentUser()
+                .then(chat.updateCurrentUser)
+                .catch(() => {});
+            }}
           />
         )}
 
@@ -279,6 +290,7 @@ export function VeltraClientApp() {
           onFlipCamera={call.flipCamera}
         />
       )}
+    </div>
     </div>
   );
 }

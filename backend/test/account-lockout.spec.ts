@@ -1,3 +1,5 @@
+import { CaptchaService } from '../src/auth/captcha.service';
+import { EmailVerificationService } from '../src/auth/email-verification.service';
 import {
   BadRequestException,
   HttpException,
@@ -46,8 +48,10 @@ describe('Wrong attempts per account', () => {
     isEnabled: jest.fn(),
     createLoginChallenge: jest.fn(),
     completeLoginChallenge: jest.fn(),
-    verifyCode: jest.fn(),
+    verifySettingsCode: jest.fn(),
   };
+  // The real TwoFactorService counts settings codes on the account like this
+  let codeIsRight = false;
 
   beforeAll(async () => {
     hash = await bcrypt.hash(PASSWORD, 4);
@@ -75,8 +79,18 @@ describe('Wrong attempts per account', () => {
         ),
     );
     usersService.findByIdWithPassword.mockResolvedValue(user);
+    codeIsRight = false;
+    twoFactor.verifySettingsCode.mockImplementation((userId: string) =>
+      limits.check([limits.settingsCode(userId)], () =>
+        Promise.resolve(codeIsRight),
+      ),
+    );
     twoFactor.isEnabled.mockResolvedValue(false);
-    twoFactor.createLoginChallenge.mockResolvedValue('c'.repeat(64));
+    twoFactor.createLoginChallenge.mockResolvedValue({
+      challengeToken: 'c'.repeat(64),
+      email: 'a***@example.test',
+      resendAfter: 60,
+    });
     twoFactor.completeLoginChallenge.mockResolvedValue(id);
     service = new AuthService(
       usersService as unknown as UsersService,
@@ -90,6 +104,8 @@ describe('Wrong attempts per account', () => {
       { disconnectUser: jest.fn() } as unknown as RealtimeService,
       twoFactor as unknown as TwoFactorService,
       limits,
+      { verify: () => Promise.resolve() } as unknown as CaptchaService,
+      {} as unknown as EmailVerificationService,
     );
   });
 
@@ -185,7 +201,7 @@ describe('Wrong attempts per account', () => {
     });
 
     it('does not count an attempt that failed because of an outage', async () => {
-      storedHash = undefined; // bcrypt.compare rejects
+      storedHash = 42 as unknown as string; // bcrypt.compare rejects
       for (let i = 0; i < 6; i++) expect(await login(PASSWORD)).toBe(500);
       storedHash = hash;
       expect(await login(PASSWORD)).toBe(200);
@@ -246,22 +262,21 @@ describe('Wrong attempts per account', () => {
 
     it('refuses after 5 wrong codes; a missing code is not counted', async () => {
       twoFactor.isEnabled.mockResolvedValue(true);
-      twoFactor.verifyCode.mockResolvedValue(false);
       for (let i = 0; i < 7; i++) {
         expect(await statusOf(change(PASSWORD))).toBe(400);
       }
       for (let i = 0; i < 5; i++) {
         expect(await statusOf(change(PASSWORD, '000000'))).toBe(400);
       }
-      twoFactor.verifyCode.mockClear();
+      codeIsRight = true;
       expect(await statusOf(change(PASSWORD, '123456'))).toBe(429);
-      expect(twoFactor.verifyCode).not.toHaveBeenCalled();
+      expect(usersService.setPasswordHash).not.toHaveBeenCalled();
     });
 
     it('is not blocked by wrong codes typed at sign-in', async () => {
       // Someone who knows the password must not stop the owner from changing it
       twoFactor.isEnabled.mockResolvedValue(true);
-      twoFactor.verifyCode.mockResolvedValue(true);
+      codeIsRight = true;
       for (let i = 0; i < 5; i++) {
         await limits.check([limits.loginCode(id)], () =>
           Promise.resolve(false),

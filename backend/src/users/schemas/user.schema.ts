@@ -1,5 +1,5 @@
 import { Schema, Prop, SchemaFactory } from '@nestjs/mongoose';
-import { HydratedDocument, Types } from 'mongoose';
+import { HydratedDocument, SchemaTypes, Types } from 'mongoose';
 
 export type UserDocument = HydratedDocument<User>;
 
@@ -64,38 +64,6 @@ export class UserSettings {
 
 export const UserSettingsSchema = SchemaFactory.createForClass(UserSettings);
 
-// Two-step verification (TOTP). Read and written only by TwoFactorService; `select: false`.
-// Secrets are AES-256-GCM encrypted with TWO_FACTOR_ENCRYPTION_KEY (TwoFactorCryptoService).
-@Schema({ _id: false })
-export class TwoFactor {
-  @Prop({ type: Boolean, default: false })
-  enabled: boolean;
-
-  // Encrypted TOTP secret, set once the first code was confirmed
-  @Prop({ type: String })
-  secret?: string;
-
-  @Prop({ type: Date })
-  enabledAt?: Date;
-
-  // Encrypted secret shown during setup, not active until confirmed (expires after 10 min)
-  @Prop({ type: String })
-  pendingSecret?: string;
-
-  @Prop({ type: Date })
-  pendingCreatedAt?: Date;
-
-  // SHA-256 hex of the unused backup codes (each usable once)
-  @Prop({ type: [String], default: [] })
-  backupCodes: string[];
-
-  // Last accepted TOTP time step: a code is never accepted twice
-  @Prop({ type: Number })
-  lastUsedStep?: number;
-}
-
-export const TwoFactorSchema = SchemaFactory.createForClass(TwoFactor);
-
 @Schema({
   timestamps: true,
 })
@@ -108,13 +76,13 @@ export class User {
   })
   username: string;
 
+  // Absent on accounts created with Google that never set one (no password sign-in then).
+  // Excluded from every query by default; only login selects it with '+password'
   @Prop({
-    required: true,
     trim: true,
-    // Excluded from every query by default; only login selects it with '+password'
     select: false,
   })
-  password: string;
+  password?: string;
 
   @Prop({
     required: true,
@@ -167,9 +135,29 @@ export class User {
   @Prop({ type: UserSettingsSchema, default: () => ({}), select: false })
   settings?: UserSettings;
 
-  // Absent = two-step verification never set up
-  @Prop({ type: TwoFactorSchema, select: false })
-  twoFactor?: TwoFactor;
+  // When the address was proven (verification link, a two-step code, or a Google sign-up).
+  // Absent = not verified: a reminder banner only. Reset if the email ever changes.
+  @Prop({ type: Date })
+  emailVerifiedAt?: Date;
+
+  // Two-step verification by email code: on while set (TwoFactorService)
+  @Prop({ type: Date, select: false })
+  twoFactorEnabledAt?: Date;
+
+  // Legacy TOTP data (removed feature). Only read as "2FA on" until the runbook in
+  // data_model.md converts it to twoFactorEnabledAt and unsets it; then delete this path.
+  @Prop({ type: SchemaTypes.Mixed, select: false })
+  twoFactor?: { enabled?: boolean; enabledAt?: Date };
+
+  // Google account id ("sub") of a linked Google sign-in; unique when present
+  @Prop({ type: String, select: false })
+  googleId?: string;
 }
 
 export const UserSchema = SchemaFactory.createForClass(User);
+
+// One Veltra account per Google account. Partial: users without Google are not indexed.
+UserSchema.index(
+  { googleId: 1 },
+  { unique: true, partialFilterExpression: { googleId: { $type: 'string' } } },
+);

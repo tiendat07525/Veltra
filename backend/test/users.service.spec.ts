@@ -169,6 +169,55 @@ describe('UsersService (Security & Password Hashing)', () => {
     });
   });
 
+  describe('findOwnProfile', () => {
+    const lean = (doc: unknown) => {
+      const chain = {
+        select: jest.fn(() => chain),
+        lean: jest.fn(() => Promise.resolve(doc)),
+      };
+      mockUserModel.findById.mockReturnValue(chain);
+      return chain;
+    };
+    const id = new Types.ObjectId().toString();
+
+    it('says how the user signs in, without the hash or the Google id', async () => {
+      const verifiedAt = new Date();
+      const chain = lean({
+        _id: id,
+        username: 'alice',
+        password: '$2b$10$hash',
+        googleId: 'g-1',
+        emailVerifiedAt: verifiedAt,
+      });
+      const profile = await service.findOwnProfile(id);
+      expect(chain.select).toHaveBeenCalledWith('+password +googleId');
+      expect(profile).toEqual({
+        _id: id,
+        username: 'alice',
+        emailVerifiedAt: verifiedAt,
+        emailVerified: true,
+        hasPassword: true,
+        googleLinked: true,
+      });
+    });
+
+    it('a Google-only, unverified account', async () => {
+      lean({ _id: id, username: 'bob' });
+      await expect(service.findOwnProfile(id)).resolves.toMatchObject({
+        emailVerified: false,
+        hasPassword: false,
+        googleLinked: false,
+      });
+    });
+
+    it('rejects an invalid id before querying', async () => {
+      await expect(service.findOwnProfile('nope')).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(mockUserModel.findById).not.toHaveBeenCalled();
+    });
+  });
+
   describe('FULLAUDIT-004 Remediation: Bounded User Listing & Pagination', () => {
     const mockQueryBuilder = (result: any[]) => {
       const q: any = {};
@@ -314,6 +363,34 @@ describe('UserSchema constraints', () => {
 
   it('should accept a complete user', async () => {
     expect(await errorsOf(new UserModel(valid))).toBeUndefined();
+  });
+
+  it('should accept a user without a password (made with Google)', async () => {
+    expect(
+      await errorsOf(
+        new UserModel({ ...valid, password: undefined, googleId: 'g-1' }),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('should keep googleId unique only where it is set, and hide it with the 2FA fields', () => {
+    const indexes = UserSchema.indexes() as [
+      Record<string, unknown>,
+      { unique?: boolean; partialFilterExpression?: unknown },
+    ][];
+    const google = indexes.find(([fields]) => 'googleId' in fields);
+    expect(google?.[1]).toMatchObject({
+      unique: true,
+      partialFilterExpression: { googleId: { $type: 'string' } },
+    });
+    for (const path of [
+      'googleId',
+      'twoFactorEnabledAt',
+      'twoFactor',
+      'password',
+    ]) {
+      expect(UserSchema.path(path)?.options?.select).toBe(false);
+    }
   });
 
   it('should not index password, while username and email stay unique', () => {

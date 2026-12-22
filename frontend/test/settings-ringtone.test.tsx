@@ -21,6 +21,8 @@ const renderSettings = (settings: UserSettings, update = vi.fn().mockResolvedVal
       browserPermission="granted"
       onRequestBrowserPermission={vi.fn()}
       onLogout={vi.fn()}
+      currentUser={null}
+      onProfileChanged={vi.fn()}
     />
   );
   fireEvent.click(screen.getByRole('tab', { name: /Thông báo/ }));

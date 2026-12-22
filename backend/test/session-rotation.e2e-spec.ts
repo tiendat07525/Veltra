@@ -89,6 +89,9 @@ describe('Refresh Token Rotation Concurrency (Real Redis E2E)', () => {
       // 2FA off: login opens the session directly
       { isEnabled: () => Promise.resolve(false) } as any,
       new AttemptLimitService(sessionService),
+      // Captcha off, no verification mail in these tests
+      { verify: () => Promise.resolve() } as any,
+      {} as any,
     );
   });
 

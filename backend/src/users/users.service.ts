@@ -88,6 +88,37 @@ export class UsersService {
     return user;
   }
 
+  /**
+   * GET /users/profile: my own user plus how I can sign in. The password hash and the Google id
+   * are never returned, only whether they exist.
+   */
+  // The signed-in user's own profile: also whether the email is verified and how they can sign in
+  async findOwnProfile(id: string) {
+    if (!Types.ObjectId.isValid(id)) {
+      throw new BadRequestException('ID người dùng không hợp lệ');
+    }
+    const user = await this.userModel
+      .findById(id)
+      .select('+password +googleId')
+      .lean<
+        Record<string, unknown> & {
+          password?: string;
+          googleId?: string;
+          emailVerifiedAt?: Date;
+        }
+      >();
+    if (!user) {
+      throw new NotFoundException(`User không tồn tại`);
+    }
+    const { password, googleId, ...profile } = user;
+    return {
+      ...profile,
+      emailVerified: !!user.emailVerifiedAt,
+      hasPassword: !!password,
+      googleLinked: !!googleId,
+    };
+  }
+
   async findPublicProfile(id: string) {
     if (!Types.ObjectId.isValid(id)) {
       throw new BadRequestException('ID người dùng không hợp lệ');

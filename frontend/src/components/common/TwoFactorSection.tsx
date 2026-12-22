@@ -1,162 +1,89 @@
 import React, { useState } from 'react';
-import { Check, Copy, Download, Loader2, ShieldCheck, ShieldOff } from 'lucide-react';
+import { Loader2, ShieldCheck, ShieldOff } from 'lucide-react';
 import { authService } from '@/services/api/auth.service';
-import { TwoFactorSetup, TwoFactorStatus } from '@/types/auth';
+import { TwoFactorStatus } from '@/types/auth';
 import { formatDate } from '@/lib/utils';
 import { apiErrorText } from '@/lib/api-error';
-import { useCopyFeedback } from '@/hooks/use-copy-feedback';
+import { useSettingsCode } from '@/hooks/use-settings-code';
 import { InlineError } from '@/components/ui/InlineError';
+import { PasswordInput } from '@/components/ui/PasswordInput';
 
 interface TwoFactorSectionProps {
   status: TwoFactorStatus | null;
   loadFailed: boolean;
+  // An account made with Google may have no password: the mailed code alone confirms it
+  hasPassword: boolean;
   // Reloads GET /auth/2fa after a change
   onChanged: () => void;
 }
 
-type Step =
-  | { kind: 'idle' }
-  | { kind: 'setup-password' }
-  | { kind: 'setup-verify'; setup: TwoFactorSetup }
-  | { kind: 'disable' }
-  | { kind: 'regenerate' }
-  | { kind: 'codes'; codes: string[] };
-
-const inputClass =
+export const settingsInputClass =
   'w-full px-3 py-2 rounded-xl bg-surface border border-line text-sm text-fg placeholder:text-fg-muted focus:outline-none focus:border-primary/50 focus:ring-2 focus:ring-primary/20';
-const primaryButton =
+export const settingsPrimaryButton =
   'flex items-center justify-center gap-2 min-h-10 px-4 rounded-xl bg-primary hover:bg-primary-hover disabled:opacity-50 text-on-primary text-xs font-semibold';
-const secondaryButton =
+export const settingsSecondaryButton =
   'flex items-center justify-center gap-1.5 min-h-10 px-3 rounded-xl border border-line text-xs font-semibold text-fg hover:bg-surface-2 disabled:opacity-50';
+const passwordClass = settingsInputClass.replace('px-3', 'pl-3');
 
-// "ABCD EFGH IJKL ..." is easier to type into an app than one long string
-const groupSecret = (secret: string) => secret.match(/.{1,4}/g)?.join(' ') ?? secret;
-
-export const TwoFactorSection: React.FC<TwoFactorSectionProps> = ({ status, loadFailed, onChanged }) => {
-  const [step, setStep] = useState<Step>({ kind: 'idle' });
+/**
+ * Two-step verification by email: when signing in, a 6-digit code is mailed to the account's
+ * address. Turning it on or off needs a code mailed now (plus the password, if there is one).
+ */
+export const TwoFactorSection: React.FC<TwoFactorSectionProps> = ({ status, loadFailed, hasPassword, onChanged }) => {
+  const [action, setAction] = useState<'enable' | 'disable' | null>(null);
   const [password, setPassword] = useState('');
   const [code, setCode] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
-  // "Đã sao chép" on the copy buttons for 2 s
-  const copied = useCopyFeedback();
+  const enableCode = useSettingsCode('enable');
+  const disableCode = useSettingsCode('disable');
+  const mailed = action === 'disable' ? disableCode : enableCode;
 
-  const goTo = (next: Step) => {
-    setStep(next);
+  const open = (next: 'enable' | 'disable' | null) => {
+    setAction(next);
     setPassword('');
     setCode('');
     setError(null);
+    enableCode.reset();
+    disableCode.reset();
   };
 
-  const run = async (action: () => Promise<void>, fallback: string) => {
+  const handleSend = async () => {
+    setError(null);
+    if (hasPassword && !password) {
+      setError('Nhập mật khẩu hiện tại');
+      return;
+    }
+    if (await mailed.send(hasPassword ? password : undefined)) setCode('');
+  };
+
+  const handleConfirm = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!mailed.sent) {
+      void handleSend();
+      return;
+    }
+    const value = code.replace(/\s/g, '');
+    if (!/^\d{6}$/.test(value)) {
+      setError('Nhập mã 6 số trong email');
+      return;
+    }
     setError(null);
     setSubmitting(true);
     try {
-      await action();
+      if (action === 'enable') await authService.enableTwoFactor(value);
+      else await authService.disableTwoFactor(value);
+      open(null);
+      onChanged();
     } catch (err: unknown) {
-      setError(apiErrorText(err, fallback));
+      setError(apiErrorText(err, action === 'enable' ? 'Không thể bật xác thực 2 bước' : 'Không thể tắt xác thực 2 bước'));
       setCode('');
     } finally {
       setSubmitting(false);
     }
   };
 
-  const copy = (text: string, key: 'secret' | 'codes') => {
-    setError(null);
-    navigator.clipboard
-      .writeText(text)
-      .then(() => copied.flash(key))
-      .catch(() => setError('Không thể sao chép, hãy chọn và sao chép thủ công'));
-  };
-
-  const downloadCodes = (codes: string[]) => {
-    const blob = new Blob([`Mã dự phòng Veltra (mỗi mã dùng một lần)\n\n${codes.join('\n')}\n`], {
-      type: 'text/plain;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement('a');
-    link.href = url;
-    link.download = 'veltra-backup-codes.txt';
-    link.click();
-    URL.revokeObjectURL(url);
-  };
-
-  const handleSetup = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password) return setError('Nhập mật khẩu hiện tại');
-    void run(async () => {
-      const setup = await authService.setupTwoFactor(password);
-      goTo({ kind: 'setup-verify', setup });
-    }, 'Không thể bắt đầu thiết lập');
-  };
-
-  const handleEnable = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!/^\d{6}$/.test(code.trim())) return setError('Nhập mã 6 số trong ứng dụng');
-    void run(async () => {
-      const { backupCodes } = await authService.enableTwoFactor(code.trim());
-      goTo({ kind: 'codes', codes: backupCodes });
-      onChanged();
-    }, 'Không thể bật xác thực 2 bước');
-  };
-
-  const handleDisable = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password || !code.trim()) return setError('Nhập mật khẩu và mã xác thực');
-    void run(async () => {
-      await authService.disableTwoFactor(password, code.trim());
-      goTo({ kind: 'idle' });
-      onChanged();
-    }, 'Không thể tắt xác thực 2 bước');
-  };
-
-  const handleRegenerate = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!password || !/^\d{6}$/.test(code.trim())) return setError('Nhập mật khẩu và mã 6 số trong ứng dụng');
-    void run(async () => {
-      const { backupCodes } = await authService.regenerateBackupCodes(password, code.trim());
-      goTo({ kind: 'codes', codes: backupCodes });
-      onChanged();
-    }, 'Không thể tạo mã dự phòng');
-  };
-
-  const errorLine = <InlineError message={error} onDismiss={() => setError(null)} />;
-  const cancelButton = (
-    <button type="button" onClick={() => goTo({ kind: 'idle' })} disabled={submitting} className={secondaryButton}>
-      Huỷ
-    </button>
-  );
-  const passwordInput = (
-    <input
-      type="password"
-      autoComplete="current-password"
-      placeholder="Mật khẩu hiện tại"
-      aria-label="Mật khẩu hiện tại"
-      value={password}
-      onChange={(e) => setPassword(e.target.value)}
-      className={inputClass}
-    />
-  );
-  const codeInput = (placeholder: string) => (
-    <input
-      type="text"
-      autoComplete="one-time-code"
-      spellCheck={false}
-      maxLength={20}
-      placeholder={placeholder}
-      aria-label="Mã xác thực"
-      value={code}
-      onChange={(e) => setCode(e.target.value)}
-      className={inputClass}
-    />
-  );
-  const submitButton = (label: string) => (
-    <button type="submit" disabled={submitting} className={primaryButton}>
-      {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-      {label}
-    </button>
-  );
-
+  const busy = submitting || mailed.sending;
   return (
     <div className="space-y-3 py-5">
       <div className="flex items-start gap-3">
@@ -166,146 +93,101 @@ export const TwoFactorSection: React.FC<TwoFactorSectionProps> = ({ status, load
           <ShieldOff className="w-5 h-5 text-fg-muted shrink-0 mt-0.5" aria-hidden="true" />
         )}
         <div>
-          <h4 className="text-xs font-semibold text-fg">Xác thực 2 bước</h4>
+          <h4 className="text-xs font-semibold text-fg">Xác thực 2 bước qua email</h4>
           <p className="text-[11px] text-fg-muted">
             {status === null
               ? loadFailed
                 ? 'Không tải được trạng thái, thử mở lại mục này.'
                 : 'Đang tải…'
               : status.enabled
-                ? `Đang bật${status.enabledAt ? ` từ ${formatDate(status.enabledAt)}` : ''} · còn ${status.backupCodesRemaining} mã dự phòng`
-                : 'Khi đăng nhập, cần thêm mã 6 số từ ứng dụng xác thực (Google Authenticator, Authy, …).'}
+                ? `Đang bật${status.enabledAt ? ` từ ${formatDate(status.enabledAt)}` : ''} · mã đăng nhập gửi tới ${status.email}`
+                : `Khi đăng nhập, cần thêm mã 6 số gửi tới ${status.email}.`}
           </p>
         </div>
       </div>
 
-      {status && step.kind === 'idle' && (
+      {status && action === null && (
         <div className="flex flex-wrap gap-2">
           {status.enabled ? (
-            <>
-              <button type="button" onClick={() => goTo({ kind: 'regenerate' })} className={secondaryButton}>
-                Tạo lại mã dự phòng
-              </button>
-              <button
-                type="button"
-                onClick={() => goTo({ kind: 'disable' })}
-                className={`${secondaryButton} text-danger`}
-              >
-                Tắt xác thực 2 bước
-              </button>
-            </>
+            <button type="button" onClick={() => open('disable')} className={`${settingsSecondaryButton} text-danger`}>
+              Tắt xác thực 2 bước
+            </button>
           ) : (
-            <button type="button" onClick={() => goTo({ kind: 'setup-password' })} className={primaryButton}>
+            <button type="button" onClick={() => open('enable')} className={settingsPrimaryButton}>
               Bật xác thực 2 bước
             </button>
           )}
         </div>
       )}
 
-      {step.kind === 'setup-password' && (
-        <form onSubmit={handleSetup} className="space-y-3">
-          <p className="text-[11px] text-fg-muted">Xác nhận mật khẩu để bắt đầu.</p>
-          {passwordInput}
-          {errorLine}
-          <div className="flex gap-2">
-            {submitButton('Tiếp tục')}
-            {cancelButton}
-          </div>
-        </form>
-      )}
-
-      {step.kind === 'setup-verify' && (
-        <form onSubmit={handleEnable} className="space-y-3">
+      {action && (
+        <form onSubmit={handleConfirm} className="space-y-3">
           <p className="text-[11px] text-fg-muted">
-            1. Trong ứng dụng xác thực, chọn thêm tài khoản bằng khoá thiết lập và nhập khoá dưới đây (loại: theo thời
-            gian). Trên điện thoại có thể bấm “Mở trong ứng dụng”.
+            {hasPassword ? 'Nhập mật khẩu rồi bấm “Gửi mã”. ' : 'Bấm “Gửi mã”. '}
+            Một mã 6 số sẽ được gửi tới {status?.email ?? 'email của bạn'} (hiệu lực 10 phút).
           </p>
-          <div className="flex items-center gap-2">
-            <code className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-surface-2 border border-line font-mono text-xs text-fg break-all select-all">
-              {groupSecret(step.setup.secret)}
-            </code>
+          {hasPassword && (
+            <PasswordInput
+              autoComplete="current-password"
+              placeholder="Mật khẩu hiện tại"
+              aria-label="Mật khẩu hiện tại"
+              value={password}
+              onChange={(e) => setPassword(e.target.value)}
+              className={passwordClass}
+              disabled={busy}
+            />
+          )}
+          {mailed.sent && (
+            <>
+              <p role="status" className="text-[11px] text-emerald-700 dark:text-emerald-300">
+                {mailed.sent.message}
+              </p>
+              <input
+                type="text"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                spellCheck={false}
+                maxLength={10}
+                placeholder="Mã 6 số trong email"
+                aria-label="Mã xác thực"
+                value={code}
+                onChange={(e) => setCode(e.target.value)}
+                className={settingsInputClass}
+                disabled={submitting}
+                autoFocus
+              />
+            </>
+          )}
+          <InlineError
+            message={error ?? mailed.error}
+            onDismiss={() => {
+              setError(null);
+              mailed.setError(null);
+            }}
+          />
+          <div className="flex flex-wrap gap-2">
+            {mailed.sent && (
+              <button type="submit" disabled={busy} className={settingsPrimaryButton}>
+                {submitting && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                {action === 'enable' ? 'Bật' : 'Tắt'}
+              </button>
+            )}
             <button
               type="button"
-              onClick={() => copy(step.setup.secret, 'secret')}
-              className={secondaryButton}
-              aria-label={copied.isFlashed('secret') ? 'Đã sao chép khoá' : 'Sao chép khoá'}
+              onClick={() => void handleSend()}
+              disabled={busy || mailed.secondsLeft > 0}
+              className={mailed.sent ? settingsSecondaryButton : settingsPrimaryButton}
             >
-              {copied.isFlashed('secret') ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+              {mailed.sending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+              {mailed.sent
+                ? mailed.secondsLeft > 0
+                  ? `Gửi lại mã (${mailed.secondsLeft} giây)`
+                  : 'Gửi lại mã'
+                : 'Gửi mã'}
             </button>
-          </div>
-          <a href={step.setup.otpauthUrl} className="inline-block text-xs font-semibold text-accent hover:underline">
-            Mở trong ứng dụng
-          </a>
-          <p className="text-[11px] text-fg-muted">2. Nhập mã 6 số ứng dụng hiển thị (khoá hết hạn sau 10 phút).</p>
-          {codeInput('123456')}
-          {errorLine}
-          <div className="flex gap-2">
-            {submitButton('Bật')}
-            {cancelButton}
-          </div>
-        </form>
-      )}
-
-      {step.kind === 'codes' && (
-        <div className="space-y-3">
-          <p className="text-[11px] text-amber-700 dark:text-amber-400">
-            Lưu các mã dự phòng này ở nơi an toàn. Mỗi mã dùng được một lần khi không có ứng dụng xác thực. Chúng chỉ
-            hiện một lần.
-          </p>
-          <ul className="grid grid-cols-2 gap-1.5 font-mono text-xs text-fg">
-            {step.codes.map((c) => (
-              <li key={c} className="px-2 py-1 rounded-lg bg-surface-2 border border-line text-center select-all">
-                {c}
-              </li>
-            ))}
-          </ul>
-          <div className="flex flex-wrap gap-2">
-            <button type="button" onClick={() => copy(step.codes.join('\n'), 'codes')} className={secondaryButton}>
-              {copied.isFlashed('codes') ? (
-                <>
-                  <Check className="w-3.5 h-3.5" /> Đã sao chép
-                </>
-              ) : (
-                <>
-                  <Copy className="w-3.5 h-3.5" /> Sao chép
-                </>
-              )}
+            <button type="button" onClick={() => open(null)} disabled={busy} className={settingsSecondaryButton}>
+              Huỷ
             </button>
-            <button type="button" onClick={() => downloadCodes(step.codes)} className={secondaryButton}>
-              <Download className="w-3.5 h-3.5" /> Tải .txt
-            </button>
-            <button type="button" onClick={() => goTo({ kind: 'idle' })} className={primaryButton}>
-              Tôi đã lưu
-            </button>
-          </div>
-          {errorLine}
-        </div>
-      )}
-
-      {step.kind === 'disable' && (
-        <form onSubmit={handleDisable} className="space-y-3">
-          <p className="text-[11px] text-fg-muted">Nhập mật khẩu và mã 6 số trong ứng dụng (hoặc một mã dự phòng).</p>
-          {passwordInput}
-          {codeInput('Mã xác thực')}
-          {errorLine}
-          <div className="flex gap-2">
-            {submitButton('Tắt')}
-            {cancelButton}
-          </div>
-        </form>
-      )}
-
-      {step.kind === 'regenerate' && (
-        <form onSubmit={handleRegenerate} className="space-y-3">
-          <p className="text-[11px] text-fg-muted">
-            Các mã dự phòng cũ sẽ ngừng hoạt động. Cần mã 6 số trong ứng dụng (không dùng mã dự phòng).
-          </p>
-          {passwordInput}
-          {codeInput('123456')}
-          {errorLine}
-          <div className="flex gap-2">
-            {submitButton('Tạo mã mới')}
-            {cancelButton}
           </div>
         </form>
       )}

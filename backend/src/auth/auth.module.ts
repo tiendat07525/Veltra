@@ -12,15 +12,21 @@ import { RealtimeModule } from 'src/realtime/realtime.module';
 import { forwardRef } from '@nestjs/common';
 import { MongooseModule } from '@nestjs/mongoose';
 import { User, UserSchema } from 'src/users/schemas/user.schema';
+import { MailModule } from 'src/mail/mail.module';
 import { TwoFactorController } from './two-factor/two-factor.controller';
 import { TwoFactorService } from './two-factor/two-factor.service';
-import { TwoFactorCryptoService } from './two-factor/two-factor-crypto.service';
+import { CaptchaService } from './captcha.service';
+import { EmailVerificationService } from './email-verification.service';
+import { GoogleIdTokenService } from './google/google-id-token.service';
+import { GoogleAuthService } from './google/google-auth.service';
+import { GoogleController } from './google/google.controller';
 
 @Module({
   imports: [
     ConfigModule,
     UsersModule,
-    // TwoFactorService reads / updates users.twoFactor (select: false) directly
+    MailModule,
+    // 2FA, email verification and Google read / update fields that are select: false
     MongooseModule.forFeature([{ name: User.name, schema: UserSchema }]),
     forwardRef(() => RealtimeModule),
     PassportModule.register({
@@ -38,7 +44,7 @@ import { TwoFactorCryptoService } from './two-factor/two-factor-crypto.service';
     }),
   ],
 
-  controllers: [AuthController, TwoFactorController],
+  controllers: [AuthController, TwoFactorController, GoogleController],
 
   providers: [
     AuthService,
@@ -46,7 +52,10 @@ import { TwoFactorCryptoService } from './two-factor/two-factor-crypto.service';
     SessionService,
     AttemptLimitService,
     TwoFactorService,
-    TwoFactorCryptoService,
+    CaptchaService,
+    EmailVerificationService,
+    GoogleIdTokenService,
+    GoogleAuthService,
   ],
 
   exports: [AuthService, PassportModule, JwtModule, SessionService],

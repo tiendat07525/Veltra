@@ -13,6 +13,9 @@ import { TwoFactorService } from '../src/auth/two-factor/two-factor.service';
 import { AttemptLimitService } from '../src/auth/attempt-limit.service';
 import { fakeAttemptLimit } from './helpers/attempt-limit';
 import { TwoFactorController } from '../src/auth/two-factor/two-factor.controller';
+import { CaptchaService } from '../src/auth/captcha.service';
+import { EmailVerificationService } from '../src/auth/email-verification.service';
+import { GoogleController } from '../src/auth/google/google.controller';
 
 describe('AuthService two-step login', () => {
   let service: AuthService;
@@ -35,6 +38,13 @@ describe('AuthService two-step login', () => {
     isEnabled: jest.fn(),
     createLoginChallenge: jest.fn(),
     completeLoginChallenge: jest.fn(),
+    resendLoginCode: jest.fn(),
+  };
+  const mockCaptcha = { verify: jest.fn() };
+  const challenge = {
+    challengeToken: 'c'.repeat(64),
+    email: 'a***@example.test',
+    resendAfter: 60,
   };
 
   beforeAll(async () => {
@@ -56,6 +66,8 @@ describe('AuthService two-step login', () => {
         { provide: RealtimeService, useValue: mockRealtimeService },
         { provide: TwoFactorService, useValue: mockTwoFactorService },
         { provide: AttemptLimitService, useValue: fakeAttemptLimit() },
+        { provide: CaptchaService, useValue: mockCaptcha },
+        { provide: EmailVerificationService, useValue: {} },
       ],
     }).compile();
     service = module.get(AuthService);
@@ -63,7 +75,8 @@ describe('AuthService two-step login', () => {
     mockUsersService.findByUsernameWithPassword.mockResolvedValue(user);
     mockUsersService.findByIdWithPassword.mockResolvedValue(user);
     mockTwoFactorService.isEnabled.mockResolvedValue(true);
-    mockTwoFactorService.createLoginChallenge.mockResolvedValue('c'.repeat(64));
+    mockTwoFactorService.createLoginChallenge.mockResolvedValue(challenge);
+    mockCaptcha.verify.mockResolvedValue(undefined);
   });
 
   const expectNoSession = () => {
@@ -73,19 +86,61 @@ describe('AuthService two-step login', () => {
     expect(mockJwtService.signAsync).not.toHaveBeenCalled();
   };
 
-  it('right password + 2FA on → challenge only: no token, no session, other devices stay signed in', async () => {
-    const result = await service.login({
-      username: 'alice',
-      password: PASSWORD,
-    });
+  it('right password + 2FA on → code mailed, challenge only: no token, no session, other devices stay signed in', async () => {
+    const result = await service.login(
+      { username: 'alice', password: PASSWORD, captchaToken: 'cf-token' },
+      'agent',
+      '1.2.3.4',
+    );
 
     expect(result).toEqual({
       message: 'Cần mã xác thực 2 bước',
       twoFactorRequired: true,
-      challengeToken: 'c'.repeat(64),
+      ...challenge,
     });
-    expect(mockTwoFactorService.createLoginChallenge).toHaveBeenCalledWith(id);
+    expect(mockTwoFactorService.createLoginChallenge).toHaveBeenCalledWith(
+      user,
+    );
+    expect(mockCaptcha.verify).toHaveBeenCalledWith(
+      'cf-token',
+      'login',
+      '1.2.3.4',
+    );
     expectNoSession();
+  });
+
+  it('captcha refused → nothing else is checked (no password compare, no attempt counted)', async () => {
+    mockCaptcha.verify.mockRejectedValue(new Error('captcha'));
+    await expect(
+      service.login({ username: 'alice', password: PASSWORD }),
+    ).rejects.toThrow('captcha');
+    expect(mockUsersService.findByUsernameWithPassword).not.toHaveBeenCalled();
+    expect(mockTwoFactorService.createLoginChallenge).not.toHaveBeenCalled();
+  });
+
+  it('an account without a password (made with Google) cannot sign in with one', async () => {
+    mockUsersService.findByUsernameWithPassword.mockResolvedValue({
+      ...user,
+      password: undefined,
+    });
+    await expect(
+      service.login({ username: 'alice', password: PASSWORD }),
+    ).rejects.toThrow(
+      new UnauthorizedException('Username hoặc mật khẩu không chính xác'),
+    );
+    expectNoSession();
+  });
+
+  it('resendTwoFactorCode passes the challenge through', async () => {
+    mockTwoFactorService.resendLoginCode.mockResolvedValue({
+      email: 'a***@example.test',
+    });
+    await expect(service.resendTwoFactorCode('c'.repeat(64))).resolves.toEqual({
+      email: 'a***@example.test',
+    });
+    expect(mockTwoFactorService.resendLoginCode).toHaveBeenCalledWith(
+      'c'.repeat(64),
+    );
   });
 
   it('wrong password + 2FA on → 401 and no challenge (2FA state not revealed)', async () => {
@@ -165,6 +220,7 @@ describe('AuthController two-step login', () => {
   const mockAuthService = {
     login: jest.fn(),
     completeTwoFactorLogin: jest.fn(),
+    resendTwoFactorCode: jest.fn(),
   };
   const req = {
     headers: { 'user-agent': 'agent' },
@@ -175,7 +231,10 @@ describe('AuthController two-step login', () => {
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [AuthController],
-      providers: [{ provide: AuthService, useValue: mockAuthService }],
+      providers: [
+        { provide: AuthService, useValue: mockAuthService },
+        { provide: EmailVerificationService, useValue: {} },
+      ],
     }).compile();
     controller = module.get(AuthController);
     jest.clearAllMocks();
@@ -187,6 +246,8 @@ describe('AuthController two-step login', () => {
       message: 'Cần mã xác thực 2 bước',
       twoFactorRequired: true as const,
       challengeToken: 'c'.repeat(64),
+      email: 'a***@example.test',
+      resendAfter: 60,
     };
     mockAuthService.login.mockResolvedValue(challenge);
 
@@ -265,17 +326,45 @@ describe('AuthController two-step login', () => {
     ) as number,
   });
 
-  it('login/2fa and every 2FA change are limited to 5 per minute', () => {
+  it('POST /auth/login/2fa/resend → the new code info, no cookie', async () => {
+    mockAuthService.resendTwoFactorCode.mockResolvedValue({
+      email: 'a***@example.test',
+    });
+    await expect(
+      controller.resendTwoFactorCode({ challengeToken: 'c'.repeat(64) }),
+    ).resolves.toEqual({ email: 'a***@example.test' });
+  });
+
+  it('login/2fa, every 2FA change and the Google sign-up / link are limited to 5 per minute', () => {
     for (const handler of [
       /* eslint-disable @typescript-eslint/unbound-method */
       AuthController.prototype.loginTwoFactor,
-      TwoFactorController.prototype.setup,
+      TwoFactorController.prototype.sendCode,
       TwoFactorController.prototype.enable,
       TwoFactorController.prototype.disable,
-      TwoFactorController.prototype.regenerateBackupCodes,
+      GoogleController.prototype.register,
+      GoogleController.prototype.link,
+      GoogleController.prototype.unlink,
       /* eslint-enable @typescript-eslint/unbound-method */
     ]) {
       expect(throttleOf(handler)).toEqual({ ttl: 60000, limit: 5 });
     }
+  });
+
+  it('a new code or a new verification mail: 3 per minute; Google sign-in 10', () => {
+    /* eslint-disable @typescript-eslint/unbound-method */
+    expect(throttleOf(AuthController.prototype.resendTwoFactorCode)).toEqual({
+      ttl: 60000,
+      limit: 3,
+    });
+    expect(throttleOf(AuthController.prototype.resendVerification)).toEqual({
+      ttl: 60000,
+      limit: 3,
+    });
+    expect(throttleOf(GoogleController.prototype.login)).toEqual({
+      ttl: 60000,
+      limit: 10,
+    });
+    /* eslint-enable @typescript-eslint/unbound-method */
   });
 });

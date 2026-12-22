@@ -12,8 +12,14 @@ import {
 import { RegisterDto } from './dto/register.dto';
 import { LoginDto } from './dto/login.dto';
 import { ChangePasswordDto } from './dto/change-password.dto';
-import { LoginTwoFactorDto } from './two-factor/dto/two-factor.dto';
+import {
+  LoginChallengeDto,
+  LoginTwoFactorDto,
+} from './two-factor/dto/two-factor.dto';
+import { VerifyEmailDto } from './dto/verify-email.dto';
 import { AuthService } from './auth.service';
+import { EmailVerificationService } from './email-verification.service';
+import { refreshCookieOptions, setRefreshCookie } from './refresh-cookie';
 import { Throttle } from '@nestjs/throttler';
 import type { Request, Response } from 'express';
 import { JwtAuthGuard } from './jwt-auth.guard';
@@ -21,12 +27,15 @@ import type { AuthenticatedRequest } from './authenticated-request';
 
 @Controller('auth')
 export class AuthController {
-  constructor(private readonly authService: AuthService) {}
+  constructor(
+    private readonly authService: AuthService,
+    private readonly emailVerification: EmailVerificationService,
+  ) {}
 
   @Post('register')
   @Throttle({ default: { limit: 5, ttl: 60000 } })
-  register(@Body() registerDto: RegisterDto) {
-    return this.authService.register(registerDto);
+  register(@Body() registerDto: RegisterDto, @Req() req: Request) {
+    return this.authService.register(registerDto, req.ip);
   }
 
   @Post('login')
@@ -47,9 +56,17 @@ export class AuthController {
       return result;
     }
 
-    this.setRefreshCookie(res, result.refreshTokenString);
+    setRefreshCookie(res, result.refreshTokenString);
 
     return { message: result.message, accessToken: result.accessToken };
+  }
+
+  // A new code for the second login step (the previous one stops working)
+  @Post('login/2fa/resend')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 3, ttl: 60000 } })
+  resendTwoFactorCode(@Body() dto: LoginChallengeDto) {
+    return this.authService.resendTwoFactorCode(dto.challengeToken);
   }
 
   @Post('login/2fa')
@@ -71,7 +88,7 @@ export class AuthController {
         ipAddress,
       );
 
-    this.setRefreshCookie(res, refreshTokenString);
+    setRefreshCookie(res, refreshTokenString);
 
     return { message, accessToken };
   }
@@ -94,7 +111,7 @@ export class AuthController {
 
     // Grace-period refresh returns no new token: keep the cookie already set
     if (newRefreshToken) {
-      this.setRefreshCookie(res, newRefreshToken);
+      setRefreshCookie(res, newRefreshToken);
     }
 
     return { accessToken };
@@ -114,7 +131,7 @@ export class AuthController {
       await this.authService.logout(userId, sessionId);
     }
 
-    res.clearCookie('refreshToken', this.getCookieOptions());
+    res.clearCookie('refreshToken', refreshCookieOptions());
     return { message: 'Đăng xuất thành công' };
   }
 
@@ -139,7 +156,7 @@ export class AuthController {
       );
 
     // The old refresh token was revoked with every session: replace the cookie
-    this.setRefreshCookie(res, refreshTokenString);
+    setRefreshCookie(res, refreshTokenString);
 
     return { message, accessToken };
   }
@@ -150,17 +167,20 @@ export class AuthController {
     return this.authService.getCurrentSession(req.user.id, req.user.sessionId);
   }
 
-  private setRefreshCookie(res: Response, token: string) {
-    res.cookie('refreshToken', token, this.getCookieOptions());
+  // The link from the verification mail (public: it may be opened while signed out)
+  @Post('email/verify')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 10, ttl: 60000 } })
+  verifyEmail(@Body() dto: VerifyEmailDto) {
+    return this.emailVerification.verify(dto.token);
   }
 
-  private getCookieOptions() {
-    return {
-      httpOnly: true,
-      secure: process.env.NODE_ENV === 'production',
-      sameSite: 'lax' as const,
-      maxAge: 7 * 24 * 60 * 60 * 1000, // 7 days
-      path: '/',
-    };
+  // "Gửi lại email xác thực" from the reminder
+  @Post('email/resend')
+  @HttpCode(HttpStatus.OK)
+  @Throttle({ default: { limit: 3, ttl: 60000 } })
+  @UseGuards(JwtAuthGuard)
+  resendVerification(@Req() req: AuthenticatedRequest) {
+    return this.emailVerification.send(req.user.id);
   }
 }

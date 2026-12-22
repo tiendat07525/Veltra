@@ -22,6 +22,10 @@ export interface User {
 
 export interface CurrentUserProfile extends User {
   email: string;
+  // GET /users/profile only: absent on an older server = treated as verified / password / no Google
+  emailVerified?: boolean;
+  hasPassword?: boolean;
+  googleLinked?: boolean;
 }
 // Socket payload (realtime.md): my own profile, or the name / avatar of a friend or co-member
 export interface UserUpdatedEvent {

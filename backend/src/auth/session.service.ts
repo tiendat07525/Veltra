@@ -50,41 +50,81 @@ export class SessionService implements OnModuleInit, OnModuleDestroy {
     }
   }
 
-  // ── Two-step login challenges: 2fa:challenge:<sha256(token)> = hash { userId, attempts } ──
+  // ── One-time codes and tokens (two-step codes, email verification, Google sign-up) ──
+  // Keys hold hashes of the secrets only; the caller names them (see each service).
 
-  async createTwoFactorChallenge(
-    tokenHash: string,
-    userId: string,
+  async putHash(
+    key: string,
+    fields: Record<string, string>,
     ttlSeconds: number,
   ): Promise<void> {
-    const key = `2fa:challenge:${tokenHash}`;
     await this.client
       .multi()
-      .hSet(key, { userId, attempts: '0' })
+      .del(key)
+      .hSet(key, fields)
       .expire(key, ttlSeconds)
       .exec();
   }
 
-  async getTwoFactorChallengeUserId(tokenHash: string): Promise<string | null> {
-    return (
-      (await this.client.hGet(`2fa:challenge:${tokenHash}`, 'userId')) ?? null
-    );
+  // null when the key does not exist (expired or used)
+  async getHash(key: string): Promise<Record<string, string> | null> {
+    const fields = await this.client.hGetAll(key);
+    return Object.keys(fields).length > 0 ? fields : null;
   }
 
-  // Returns the failed attempts so far (0 when the challenge no longer exists)
-  async recordTwoFactorChallengeFailure(tokenHash: string): Promise<number> {
-    const key = `2fa:challenge:${tokenHash}`;
-    // HINCRBY would re-create an expired key; only count while it exists
-    const attempts = (await this.client.eval(
-      "if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('HINCRBY', KEYS[1], 'attempts', 1) else return 0 end",
-      { keys: [key] },
+  // Sets fields only while the key exists (never re-creates an expired one, TTL kept)
+  async updateHash(
+    key: string,
+    fields: Record<string, string>,
+  ): Promise<boolean> {
+    const updated = (await this.client.eval(
+      "if redis.call('EXISTS', KEYS[1]) == 0 then return 0 end redis.call('HSET', KEYS[1], unpack(ARGV)) return 1",
+      { keys: [key], arguments: Object.entries(fields).flat() },
     )) as number;
-    return attempts;
+    return updated === 1;
+  }
+
+  // +1 on a field while the key exists; 0 when it does not (HINCRBY alone would re-create it)
+  async incrementHashField(key: string, field: string): Promise<number> {
+    return (await this.client.eval(
+      "if redis.call('EXISTS', KEYS[1]) == 1 then return redis.call('HINCRBY', KEYS[1], ARGV[1], 1) else return 0 end",
+      { keys: [key], arguments: [field] },
+    )) as number;
   }
 
   // true only for the caller that actually removed it (single use)
-  async deleteTwoFactorChallenge(tokenHash: string): Promise<boolean> {
-    return (await this.client.del(`2fa:challenge:${tokenHash}`)) === 1;
+  async deleteKey(key: string): Promise<boolean> {
+    return (await this.client.del(key)) === 1;
+  }
+
+  // 0 = claimed now (nothing sent recently); otherwise the seconds left to wait
+  async claimCooldown(key: string, ttlSeconds: number): Promise<number> {
+    const set = await this.client.set(key, '1', { NX: true, EX: ttlSeconds });
+    if (set === 'OK') return 0;
+    return Math.max(1, await this.client.ttl(key));
+  }
+
+  async releaseCooldown(key: string): Promise<void> {
+    await this.client.del(key);
+  }
+
+  async putJson(
+    key: string,
+    value: unknown,
+    ttlSeconds: number,
+  ): Promise<void> {
+    await this.client.set(key, JSON.stringify(value), { EX: ttlSeconds });
+  }
+
+  async getJson<T>(key: string): Promise<T | null> {
+    const raw = await this.client.get(key);
+    return raw ? (JSON.parse(raw) as T) : null;
+  }
+
+  // Read and delete in one step: only one caller gets the value
+  async takeJson<T>(key: string): Promise<T | null> {
+    const raw = await this.client.getDel(key);
+    return raw ? (JSON.parse(raw) as T) : null;
   }
 
   // ── Wrong attempts per account (AttemptLimitService): counter with a fixed window ──

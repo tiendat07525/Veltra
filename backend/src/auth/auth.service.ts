@@ -19,12 +19,14 @@ import { Types } from 'mongoose';
 import { isDuplicateKeyError } from '../common/mongo-errors';
 import { TwoFactorService } from './two-factor/two-factor.service';
 import { AttemptLimitService } from './attempt-limit.service';
+import { CaptchaService } from './captcha.service';
+import { EmailVerificationService } from './email-verification.service';
 
 // Same message for every conflict so the response does not reveal which field is taken
 const REGISTER_CONFLICT_MESSAGE = 'Email hoặc username đã được sử dụng';
 
 // User fields that go into the JWT payload and the Redis session
-interface SessionUser {
+export interface SessionUser {
   _id: Types.ObjectId;
   email: string;
   username: string;
@@ -41,9 +43,12 @@ export class AuthService {
     private readonly realtimeService: RealtimeService,
     private readonly twoFactorService: TwoFactorService,
     private readonly attemptLimit: AttemptLimitService,
+    private readonly captcha: CaptchaService,
+    private readonly emailVerification: EmailVerificationService,
   ) {}
 
-  async register(registerDto: RegisterDto) {
+  async register(registerDto: RegisterDto, ipAddress?: string) {
+    await this.captcha.verify(registerDto.captchaToken, 'register', ipAddress);
     // Always run both lookups so response time does not depend on which one matched
     const [emailOwner, usernameOwner] = await Promise.all([
       this.usersService.findByEmail(registerDto.email),
@@ -54,9 +59,11 @@ export class AuthService {
     }
 
     const hashedPassword = await bcrypt.hash(registerDto.password, 10);
+    let created: Awaited<ReturnType<UsersService['create']>>;
     try {
-      return await this.usersService.create({
-        ...registerDto,
+      created = await this.usersService.create({
+        username: registerDto.username,
+        email: registerDto.email,
         password: hashedPassword,
       });
     } catch (err: unknown) {
@@ -66,9 +73,15 @@ export class AuthService {
       }
       throw err;
     }
+    // Not blocking: a mail that fails can be sent again from the reminder after signing in
+    const emailVerificationSent =
+      await this.emailVerification.sendAfterRegister(String(created.data._id));
+    return { ...created, emailVerificationSent };
   }
 
   async login(loginDto: LoginDto, userAgent?: string, ipAddress?: string) {
+    // Before any password check: a bot without a token never reaches the counters
+    await this.captcha.verify(loginDto.captchaToken, 'login', ipAddress);
     const user = await this.usersService.findByUsernameWithPassword(
       loginDto.username,
     );
@@ -77,30 +90,43 @@ export class AuthService {
     // Unknown usernames are counted like existing ones: a 429 reveals nothing
     const isMatch = await this.attemptLimit.check(
       [fromIp, this.attemptLimit.login(loginDto.username)],
-      async () =>
-        !!user && (await bcrypt.compare(loginDto.password, user.password)),
+      async () => {
+        // An account made with Google may have no password: no password sign-in then
+        const hash = user?.password;
+        return !!hash && (await bcrypt.compare(loginDto.password, hash));
+      },
     );
     if (!user || !isMatch) {
       throw new UnauthorizedException('Username hoặc mật khẩu không chính xác');
     }
 
-    // 2FA on: no session yet (other devices stay signed in), only a one-time challenge
+    const result = await this.finishLogin(user, userAgent, ipAddress);
+    if (!('twoFactorRequired' in result)) await this.attemptLimit.clear(fromIp);
+    return result;
+  }
+
+  /**
+   * The identity is proven (password or Google): 2FA off → a session; 2FA on → no session yet
+   * (other devices stay signed in), a one-time challenge and a code mailed to the account.
+   */
+  async finishLogin(user: SessionUser, userAgent?: string, ipAddress?: string) {
     if (await this.twoFactorService.isEnabled(user._id)) {
-      const challengeToken = await this.twoFactorService.createLoginChallenge(
-        user._id.toString(),
-      );
+      const challenge = await this.twoFactorService.createLoginChallenge(user);
       return {
         message: 'Cần mã xác thực 2 bước',
         twoFactorRequired: true as const,
-        challengeToken,
+        ...challenge,
       };
     }
-
-    await this.attemptLimit.clear(fromIp);
     return this.createSessionAndTokens(user, userAgent, ipAddress);
   }
 
-  // Second step of a 2FA login: the challenge from login + a TOTP or backup code
+  // "Gửi lại mã" on the second login step
+  resendTwoFactorCode(challengeToken: string) {
+    return this.twoFactorService.resendLoginCode(challengeToken);
+  }
+
+  // Second step of a 2FA login: the challenge from login + the code from the email
   async completeTwoFactorLogin(
     challengeToken: string,
     code: string,
@@ -246,28 +272,40 @@ export class AuthService {
       throw new UnauthorizedException('Người dùng không tồn tại');
     }
 
-    const isMatch = await this.attemptLimit.check(
-      [this.attemptLimit.currentPassword(userId)],
-      () => bcrypt.compare(dto.currentPassword, user.password),
-    );
-    if (!isMatch) {
-      throw new BadRequestException('Mật khẩu hiện tại không đúng');
+    const currentHash = user.password;
+    if (currentHash) {
+      const currentPassword = dto.currentPassword;
+      if (!currentPassword) {
+        throw new BadRequestException('Cần mật khẩu hiện tại');
+      }
+      const isMatch = await this.attemptLimit.check(
+        [this.attemptLimit.currentPassword(userId)],
+        () => bcrypt.compare(currentPassword, currentHash),
+      );
+      if (!isMatch) {
+        throw new BadRequestException('Mật khẩu hiện tại không đúng');
+      }
+      if (await bcrypt.compare(dto.newPassword, currentHash)) {
+        throw new BadRequestException(
+          'Mật khẩu mới phải khác mật khẩu hiện tại',
+        );
+      }
     }
-    if (await bcrypt.compare(dto.newPassword, user.password)) {
-      throw new BadRequestException('Mật khẩu mới phải khác mật khẩu hiện tại');
-    }
-    // 2FA on: a TOTP or backup code too (checked last, so a wrong password does not use it up)
-    if (await this.twoFactorService.isEnabled(user._id)) {
+    // A code from the email too when 2FA is on, and always when the account has no password
+    // yet (made with Google). Checked last, so a wrong password does not use it up.
+    if (!currentHash || (await this.twoFactorService.isEnabled(user._id))) {
       const code = dto.code;
       if (!code) {
-        throw new BadRequestException('Cần mã xác thực 2 bước');
+        throw new BadRequestException('Cần mã xác thực gửi qua email');
       }
-      const isCodeValid = await this.attemptLimit.check(
-        [this.attemptLimit.settingsCode(userId)],
-        () => this.twoFactorService.verifyCode(userId, code),
-      );
-      if (!isCodeValid) {
-        throw new BadRequestException('Mã xác thực không đúng');
+      if (
+        !(await this.twoFactorService.verifySettingsCode(
+          userId,
+          'password',
+          code,
+        ))
+      ) {
+        throw new BadRequestException('Mã xác thực không đúng hoặc đã hết hạn');
       }
     }
 
@@ -279,7 +317,9 @@ export class AuthService {
       await this.createSessionAndTokens(user, userAgent, ipAddress);
 
     return {
-      message: 'Đổi mật khẩu thành công',
+      message: currentHash
+        ? 'Đổi mật khẩu thành công'
+        : 'Đặt mật khẩu thành công',
       accessToken,
       refreshTokenString,
     };

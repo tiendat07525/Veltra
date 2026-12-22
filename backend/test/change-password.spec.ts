@@ -1,3 +1,5 @@
+import { CaptchaService } from '../src/auth/captcha.service';
+import { EmailVerificationService } from '../src/auth/email-verification.service';
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   BadRequestException,
@@ -17,6 +19,11 @@ import { ChangePasswordDto } from '../src/auth/dto/change-password.dto';
 import { TwoFactorService } from '../src/auth/two-factor/two-factor.service';
 import { AttemptLimitService } from '../src/auth/attempt-limit.service';
 import { fakeAttemptLimit } from './helpers/attempt-limit';
+
+const mockCaptcha = { verify: jest.fn().mockResolvedValue(undefined) };
+const mockEmailVerification = {
+  sendAfterRegister: jest.fn().mockResolvedValue(true),
+};
 
 describe('AuthService.changePassword / getCurrentSession', () => {
   let service: AuthService;
@@ -42,7 +49,7 @@ describe('AuthService.changePassword / getCurrentSession', () => {
   };
   const mockTwoFactorService = {
     isEnabled: jest.fn(),
-    verifyCode: jest.fn(),
+    verifySettingsCode: jest.fn(),
   };
 
   beforeAll(async () => {
@@ -59,6 +66,8 @@ describe('AuthService.changePassword / getCurrentSession', () => {
         { provide: RealtimeService, useValue: mockRealtimeService },
         { provide: TwoFactorService, useValue: mockTwoFactorService },
         { provide: AttemptLimitService, useValue: fakeAttemptLimit() },
+        { provide: CaptchaService, useValue: mockCaptcha },
+        { provide: EmailVerificationService, useValue: mockEmailVerification },
       ],
     }).compile();
     service = module.get(AuthService);
@@ -70,7 +79,7 @@ describe('AuthService.changePassword / getCurrentSession', () => {
       password: oldHash,
     });
     mockTwoFactorService.isEnabled.mockResolvedValue(false);
-    mockTwoFactorService.verifyCode.mockResolvedValue(false);
+    mockTwoFactorService.verifySettingsCode.mockResolvedValue(false);
   });
 
   const expectNothingChanged = () => {
@@ -152,11 +161,13 @@ describe('AuthService.changePassword / getCurrentSession', () => {
       mockTwoFactorService.isEnabled.mockResolvedValue(true);
     });
 
-    it('no code → 400 "Cần mã xác thực 2 bước", nothing stored', async () => {
+    it('no code → 400 "Cần mã xác thực gửi qua email", nothing stored', async () => {
       await expect(
         service.changePassword(id, { currentPassword: OLD, newPassword: NEW }),
-      ).rejects.toThrow(new BadRequestException('Cần mã xác thực 2 bước'));
-      expect(mockTwoFactorService.verifyCode).not.toHaveBeenCalled();
+      ).rejects.toThrow(
+        new BadRequestException('Cần mã xác thực gửi qua email'),
+      );
+      expect(mockTwoFactorService.verifySettingsCode).not.toHaveBeenCalled();
       expectNothingChanged();
     });
 
@@ -167,15 +178,18 @@ describe('AuthService.changePassword / getCurrentSession', () => {
           newPassword: NEW,
           code: '000000',
         }),
-      ).rejects.toThrow(new BadRequestException('Mã xác thực không đúng'));
-      expect(mockTwoFactorService.verifyCode).toHaveBeenCalledWith(
+      ).rejects.toThrow(
+        new BadRequestException('Mã xác thực không đúng hoặc đã hết hạn'),
+      );
+      expect(mockTwoFactorService.verifySettingsCode).toHaveBeenCalledWith(
         id,
+        'password',
         '000000',
       );
       expectNothingChanged();
     });
 
-    it('wrong password → 400 before the code is checked (a backup code is not used up)', async () => {
+    it('wrong password → 400 before the code is checked (the code is not used up)', async () => {
       await expect(
         service.changePassword(id, {
           currentPassword: 'wrong',
@@ -185,12 +199,12 @@ describe('AuthService.changePassword / getCurrentSession', () => {
       ).rejects.toThrow(
         new BadRequestException('Mật khẩu hiện tại không đúng'),
       );
-      expect(mockTwoFactorService.verifyCode).not.toHaveBeenCalled();
+      expect(mockTwoFactorService.verifySettingsCode).not.toHaveBeenCalled();
       expectNothingChanged();
     });
 
     it('right code → password changed and a new session opened', async () => {
-      mockTwoFactorService.verifyCode.mockResolvedValue(true);
+      mockTwoFactorService.verifySettingsCode.mockResolvedValue(true);
 
       const result = await service.changePassword(id, {
         currentPassword: OLD,
@@ -210,8 +224,50 @@ describe('AuthService.changePassword / getCurrentSession', () => {
       newPassword: NEW,
       code: '123456',
     });
-    expect(mockTwoFactorService.verifyCode).not.toHaveBeenCalled();
+    expect(mockTwoFactorService.verifySettingsCode).not.toHaveBeenCalled();
     expect(mockUsersService.setPasswordHash).toHaveBeenCalled();
+  });
+
+  it('an account with a password needs the current one', async () => {
+    await expect(
+      service.changePassword(id, { newPassword: NEW, code: '123456' }),
+    ).rejects.toThrow(new BadRequestException('Cần mật khẩu hiện tại'));
+    expectNothingChanged();
+  });
+
+  describe('account without a password (made with Google): "Đặt mật khẩu"', () => {
+    beforeEach(() => {
+      mockUsersService.findByIdWithPassword.mockResolvedValue({
+        _id: userId,
+        username: 'alice',
+        email: 'alice@example.test',
+      });
+    });
+
+    it('needs the mailed code even with 2FA off', async () => {
+      await expect(
+        service.changePassword(id, { newPassword: NEW }),
+      ).rejects.toThrow(
+        new BadRequestException('Cần mã xác thực gửi qua email'),
+      );
+      expectNothingChanged();
+    });
+
+    it('right code → password set, all other sessions signed out', async () => {
+      mockTwoFactorService.verifySettingsCode.mockResolvedValue(true);
+      const result = await service.changePassword(id, {
+        newPassword: NEW,
+        code: '123456',
+      });
+      expect(mockTwoFactorService.verifySettingsCode).toHaveBeenCalledWith(
+        id,
+        'password',
+        '123456',
+      );
+      expect(mockUsersService.setPasswordHash).toHaveBeenCalled();
+      expect(mockSessionService.revokeAllUserSessions).toHaveBeenCalledWith(id);
+      expect(result.message).toBe('Đặt mật khẩu thành công');
+    });
   });
 
   describe('getCurrentSession', () => {
@@ -270,7 +326,6 @@ describe('ChangePasswordDto', () => {
 
   it.each([
     ['a short new password', { currentPassword: 'x', newPassword: 'Ab1!' }],
-    ['a missing current password', { newPassword: 'Abc12!' }],
     ['a non-string', { currentPassword: 1, newPassword: 'Abc12!' }],
     [
       'a non-string code',

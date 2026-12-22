@@ -1,13 +1,24 @@
-import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
+import {
+  IsIn,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  MaxLength,
+} from 'class-validator';
+import type { SettingsPurpose } from '../two-factor.service';
 
-// A TOTP code (6 digits) or a backup code (xxxxx-xxxxx); spaces / hyphens are ignored later
+// A 6-digit code; spaces / hyphens are ignored later
 export const TWO_FACTOR_CODE_MAX_LENGTH = 20;
 
-export class TwoFactorPasswordDto {
+export class SendTwoFactorCodeDto {
+  @IsIn(['enable', 'disable', 'password'])
+  purpose: SettingsPurpose;
+
+  // Required when the account has a password (checked in the service)
+  @IsOptional()
   @IsString()
-  @IsNotEmpty()
   @MaxLength(100)
-  currentPassword: string;
+  currentPassword?: string;
 }
 
 export class TwoFactorCodeDto {
@@ -17,19 +28,14 @@ export class TwoFactorCodeDto {
   code: string;
 }
 
-export class TwoFactorPasswordCodeDto extends TwoFactorPasswordDto {
-  @IsString()
-  @IsNotEmpty()
-  @MaxLength(TWO_FACTOR_CODE_MAX_LENGTH)
-  code: string;
-}
-
-export class LoginTwoFactorDto {
+export class LoginChallengeDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(128)
   challengeToken: string;
+}
 
+export class LoginTwoFactorDto extends LoginChallengeDto {
   @IsString()
   @IsNotEmpty()
   @MaxLength(TWO_FACTOR_CODE_MAX_LENGTH)

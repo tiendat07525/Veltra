@@ -1,4 +1,5 @@
 import { IsNotEmpty, IsString, Length } from 'class-validator';
+import { IsCaptchaToken } from './captcha-token';
 
 export class LoginDto {
   @IsString()
@@ -10,4 +11,7 @@ export class LoginDto {
   @IsNotEmpty()
   @Length(6, 100)
   password: string;
+
+  @IsCaptchaToken()
+  captchaToken?: string;
 }
