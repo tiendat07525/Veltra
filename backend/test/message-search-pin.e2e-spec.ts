@@ -306,11 +306,15 @@ describe('Pins and message search (Real MongoDB replica set)', () => {
       );
       expect(stored?.lastSeq).toBe(n);
 
-      // Full: the next one is refused with a clear reason
+      // Full: a message that is not pinned yet is refused with a clear reason
+      // (sent[last] may be the concurrent winner, and re-pinning is a no-op)
+      const notPinned = sent
+        .slice(MAX_PINS - 1)
+        .find((_, i) => results[i].status === 'rejected')!;
       await expect(
         groupService.pinMessage(
           conversationId.toString(),
-          sent[sent.length - 1]._id,
+          notPinned._id,
           a.toString(),
         ),
       ).rejects.toThrow(`tối đa ${MAX_PINS}`);
