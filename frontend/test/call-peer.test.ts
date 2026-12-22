@@ -20,6 +20,11 @@ class FakePC {
   }
   addTrack(track: unknown) {
     this.added.push(track);
+    this.senders.push({ track: track as { kind: string }, replaceTrack: vi.fn(async (t: { kind: string }) => void (this.senders[0].track = t)) });
+  }
+  senders: { track: { kind: string } | null; replaceTrack: ReturnType<typeof vi.fn> }[] = [];
+  getSenders() {
+    return this.senders;
   }
   transceivers: { kind: string; init: RTCRtpTransceiverInit }[] = [];
   addTransceiver(kind: string, init: RTCRtpTransceiverInit) {
@@ -175,5 +180,30 @@ describe('CallPeer', () => {
     }).offer();
     expect(FakePC.all[1].transceivers).toEqual([]);
     expect(FakePC.all[1].added).toEqual([track, cam]);
+  });
+});
+
+describe('CallPeer: replaceTrack', () => {
+  it('sends the new track on the current connection, without a new offer', async () => {
+    const peer = make();
+    await peer.offer();
+    const pc = FakePC.all[FakePC.all.length - 1];
+    const before = sent.length;
+    const mic = { kind: 'audio' } as MediaStreamTrack;
+    await peer.replaceTrack(mic);
+    expect(pc.senders[0].replaceTrack).toHaveBeenCalledWith(mic);
+    expect(sent.length).toBe(before);
+  });
+
+  it('nothing to do before the first connection, for another kind, or once closed', async () => {
+    const peer = make();
+    await expect(peer.replaceTrack({ kind: 'audio' } as MediaStreamTrack)).resolves.toBeUndefined();
+    await peer.offer();
+    const pc = FakePC.all[FakePC.all.length - 1];
+    await peer.replaceTrack({ kind: 'video' } as MediaStreamTrack);
+    expect(pc.senders[0].replaceTrack).not.toHaveBeenCalled();
+    peer.close();
+    await peer.replaceTrack({ kind: 'audio' } as MediaStreamTrack);
+    expect(pc.senders[0].replaceTrack).not.toHaveBeenCalled();
   });
 });

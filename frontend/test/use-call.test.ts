@@ -59,7 +59,7 @@ const call = (over: Partial<CallInfo> = {}): CallInfo => ({
 });
 const incoming = (over: Partial<CallInfo> = {}) => call({ callerId: 'bob', calleeId: 'me', ...over });
 
-let track: { stop: ReturnType<typeof vi.fn>; enabled: boolean };
+let track: { stop: ReturnType<typeof vi.fn>; enabled: boolean; kind: string; addEventListener: ReturnType<typeof vi.fn>; getSettings: () => object };
 let getUserMedia: ReturnType<typeof vi.fn>;
 const emit = (event: string, payload?: unknown) => act(() => handlers.get(event)!(payload));
 const joinAck = (peerJoined = false) => ({ ok: true, data: { role: 'caller', state: 'ringing', peerJoined } });
@@ -73,7 +73,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   handlers.clear();
   peers.length = 0;
-  track = { stop: vi.fn(), enabled: true };
+  track = { stop: vi.fn(), enabled: true, kind: 'audio', addEventListener: vi.fn(), getSettings: () => ({ deviceId: 'mic-1' }) };
   const stream = { getTracks: () => [track], getAudioTracks: () => [track], getVideoTracks: () => [] };
   getUserMedia = vi.fn().mockResolvedValue(stream);
   Object.defineProperty(navigator, 'mediaDevices', { value: { getUserMedia }, configurable: true });
@@ -415,9 +415,9 @@ describe('useCall: at start', () => {
 });
 
 describe('useCall: video', () => {
-  let camera: { stop: ReturnType<typeof vi.fn>; enabled: boolean };
+  let camera: { stop: ReturnType<typeof vi.fn>; enabled: boolean; kind: string; addEventListener: ReturnType<typeof vi.fn>; getSettings: () => object };
   beforeEach(() => {
-    camera = { stop: vi.fn(), enabled: true };
+    camera = { stop: vi.fn(), enabled: true, kind: 'video', addEventListener: vi.fn(), getSettings: () => ({ deviceId: 'cam-1', facingMode: 'user' }) };
     getUserMedia.mockImplementation(async (c: MediaStreamConstraints) => ({
       getTracks: () => (c.video ? [track, camera] : [track]),
       getAudioTracks: () => [track],
