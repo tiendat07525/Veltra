@@ -23,6 +23,7 @@ interface MessageListProps {
   onRevokeMessage?: (id: string) => Promise<void>;
   onReactMessage?: (id: string, emoji: ReactionEmoji | null) => Promise<void>;
   onRetryMessage?: (clientMsgId: string) => void;
+  onDiscardMessage?: (clientMsgId: string) => void;
   onOpenImage: (url: string, name: string) => void;
   // Direct conversations: "Gọi lại" on call records
   onCallAgain?: (media: CallMedia) => void;
@@ -53,6 +54,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   onRevokeMessage,
   onReactMessage,
   onRetryMessage,
+  onDiscardMessage,
   onOpenImage,
   onCallAgain,
   onReplyMessage,
@@ -256,6 +258,7 @@ export const MessageList: React.FC<MessageListProps> = ({
                     onRevokeMessage={onRevokeMessage}
                     onReactMessage={onReactMessage}
                     onRetryMessage={onRetryMessage}
+                    onDiscardMessage={onDiscardMessage}
                     onOpenImage={onOpenImage}
                     onCallAgain={conversation.type === 'direct' ? onCallAgain : undefined}
                     onReply={onReplyMessage}

@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Message, MessageEdit, ReactionEmoji, ReactionUpdate } from '@/types/message';
+import { Message, MessageEdit, MessagesResponse, ReactionEmoji, ReactionUpdate } from '@/types/message';
 import { messageService } from '@/services/api/message.service';
 import { conversationService } from '@/services/api/conversation.service';
 import { socketService } from '@/services/socket/socket.service';
@@ -42,8 +42,10 @@ const withKnown = (list: Message[], h: History) =>
 
 const NO_MESSAGES: Message[] = [];
 const PAGE_SIZE = 50;
-// Resync reads at most this many pages back from the newest message
-const RESYNC_MAX_PAGES = 4;
+// Gap fill reads at most this many pages of GAP_PAGE_SIZE forward (afterSeq); further behind, the
+// newest page is read instead, like opening the conversation again
+const GAP_MAX_PAGES = 5;
+const GAP_PAGE_SIZE = 100;
 // A gap is filled only if it is still there after this long (events may arrive out of order)
 const GAP_WAIT_MS = 500;
 // A response that no longer belongs to the open conversation
@@ -113,7 +115,7 @@ export function useMessages(
   );
 
   // Optimistic messages of every conversation
-  const { outbox, send, retry, settle, dropConversation } = useOutbox(addStored);
+  const { outbox, send, retry, discard, settle, dropConversation, resume } = useOutbox(addStored, currentUserId);
 
   const viewingRef = useRef(viewing);
   // Not seen yet because nobody was looking: the highest seq to mark once the user looks again
@@ -144,10 +146,12 @@ export function useMessages(
     if (unseen.convId === conversationId) markSeen(unseen.convId, unseen.upToSeq);
   }, [viewing, conversationId, markSeen]);
 
-  // Missed while disconnected ('reconnect') or on the way ('gap'): read history back from the newest
-  // message until it meets what is held; after a reconnect also until it covers it, for missed revokes.
-  // No loading state, and nothing is lost on failure. One run at a time; a call during one (or during
-  // the first load) runs it once more afterwards.
+  // Missed while disconnected ('reconnect') or on the way ('gap'): the messages after the last one held
+  // without a gap are read forward (afterSeq, up to 5 pages of 100). After a reconnect the newest page is
+  // read first as well, for revokes / edits / reactions of recent messages missed meanwhile. Too far
+  // behind: only the newest page is kept, like opening the conversation again. No loading state, and
+  // nothing is lost on failure. One run at a time; a call during one (or during the first load) runs it
+  // once more afterwards.
   const resyncRef = useRef<{ running: boolean; again: 'reconnect' | 'gap' | null }>({ running: false, again: null });
   // `conversation:seq` after which the server itself has nothing: do not ask again for every message
   const knownGapRef = useRef('');
@@ -165,47 +169,71 @@ export function useMessages(
         const convId = history.conversationId;
         const held = history.messages;
         const top = contiguousTop(held) ?? 0;
-        const oldest = held[0]?.seq ?? 1;
         const lastHeld = held[held.length - 1]?.seq ?? 0;
-        const target = next === 'reconnect' ? oldest : top + 1;
         const generation = generationRef.current;
+        const current = () => {
+          // Another conversation was opened, or this one reloaded: that load is enough
+          if (generation !== generationRef.current) throw STALE;
+        };
 
         state.running = true;
         state.again = null;
         try {
-          let fresh: Message[] = [];
-          let hasMore = true;
-          for (let pages = 0; pages < RESYNC_MAX_PAGES && hasMore; pages++) {
-            const data = await messageService.getMessages(convId, PAGE_SIZE, fresh[0]?.seq);
-            // Another conversation was opened, or this one reloaded: that load is enough
-            if (generation !== generationRef.current) throw STALE;
-            fresh = [...data.messages, ...fresh];
-            hasMore = data.hasMore;
-            if ((fresh[0]?.seq ?? 0) <= target) break;
+          let newest: MessagesResponse | null = null;
+          if (next === 'reconnect') {
+            newest = await messageService.getMessages(convId, PAGE_SIZE);
+            current();
           }
-          settle(fresh);
 
-          const freshFrom = fresh[0]?.seq ?? 1;
-          if (freshFrom <= top + 1) {
-            updateHistory(convId, (h) => ({
-              messages: withKnown(mergeBySeq(h.messages, fresh), h),
-              ...(freshFrom <= oldest ? { hasMore } : {}),
-            }));
-          } else {
-            // Too far behind: keep only the newest pages, like opening the conversation again.
-            // Older messages still on the way no longer fit in front of them.
+          // Forward from the last message held without a gap, until it meets the newest page (or the end)
+          let forward: Message[] = [];
+          // Nothing was held: the newest page is all there is, like a first load
+          let behind = held.length === 0;
+          const meets = () => {
+            const reached = forward[forward.length - 1]?.seq ?? top;
+            return newest !== null && reached + 1 >= (newest.messages[0]?.seq ?? 1);
+          };
+          if (!behind && !meets()) {
+            let after = top;
+            let more = true;
+            for (let pages = 0; more; pages++) {
+              if (pages === GAP_MAX_PAGES) {
+                behind = true;
+                break;
+              }
+              const data = await messageService.getMessagesAfter(convId, after, GAP_PAGE_SIZE);
+              current();
+              forward = [...forward, ...data.messages];
+              after = forward[forward.length - 1]?.seq ?? after;
+              more = data.hasMore && data.messages.length > 0;
+              if (meets()) break;
+            }
+          }
+
+          if (behind) {
+            // Too far behind: keep only the newest page, like opening the conversation again.
+            // Older messages still on the way no longer fit in front of it.
+            const page = newest ?? (await messageService.getMessages(convId, PAGE_SIZE));
+            current();
+            settle(page.messages);
             nextGeneration();
             updateHistory(convId, (h) => ({
-              messages: withKnown(mergeNewestPage(h.messages, fresh), h),
-              hasMore,
+              messages: withKnown(mergeNewestPage(h.messages, page.messages), h),
+              hasMore: page.hasMore,
               loadingMore: false,
+            }));
+          } else {
+            const fresh = [...forward, ...(newest?.messages ?? NO_MESSAGES)];
+            settle(fresh);
+            updateHistory(convId, (h) => ({
+              messages: withKnown(mergeBySeq(h.messages, fresh), h),
             }));
           }
 
           const shown = historyRef.current?.messages ?? NO_MESSAGES;
           if (hasGap(shown)) knownGapRef.current = `${convId}:${contiguousTop(shown)}`;
-          const newest = shown[shown.length - 1]?.seq ?? 0;
-          if (newest > lastHeld) markSeen(convId, newest);
+          const newestSeq = shown[shown.length - 1]?.seq ?? 0;
+          if (newestSeq > lastHeld) markSeen(convId, newestSeq);
         } catch (err: unknown) {
           // The next reconnect or message retries
           if (err !== STALE) console.error('Lỗi khi đồng bộ tin nhắn:', err);
@@ -318,6 +346,8 @@ export function useMessages(
     const handleRemoved = (payload: { conversationId: string }) => dropConversation(String(payload.conversationId));
 
     const handleConnect = () => {
+      // Unsent messages first: what failed while offline goes out now
+      resume();
       if (historyRef.current?.error) void fetchMessages();
       else void resync('reconnect');
     };
@@ -336,7 +366,7 @@ export function useMessages(
       socketService.off('message:edited', handleEdited);
       socketService.off('conversation:removed', handleRemoved);
     };
-  }, [addStored, updateHistory, settle, dropConversation, markSeen, fetchMessages, resync, applyReactionUpdate, applyEdit]);
+  }, [addStored, updateHistory, settle, dropConversation, resume, markSeen, fetchMessages, resync, applyReactionUpdate, applyEdit]);
 
   const loadMore = useCallback(async () => {
     const held = historyRef.current;
@@ -442,6 +472,7 @@ export function useMessages(
     loadingMore: open?.loadingMore ?? false,
     sendMessage,
     retryMessage: retry,
+    discardMessage: discard,
     loadMore,
     refetch: fetchMessages,
     revokeMessage,

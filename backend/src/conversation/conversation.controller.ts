@@ -61,6 +61,9 @@ export class ConversationController {
     // Non-integer values are rejected with 400 by the pipe
     @Query('beforeSeq', new ParseIntPipe({ optional: true }))
     beforeSeq: number | undefined,
+    // Gap fill: messages with seq > afterSeq, oldest first
+    @Query('afterSeq', new ParseIntPipe({ optional: true }))
+    afterSeq: number | undefined,
     @Req() req: AuthenticatedRequest,
   ) {
     const userId = req.user._id.toString();
@@ -70,6 +73,7 @@ export class ConversationController {
       userId,
       Number(limit) || 50,
       beforeSeq,
+      afterSeq,
     );
   }
 

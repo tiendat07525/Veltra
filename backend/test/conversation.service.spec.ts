@@ -53,11 +53,16 @@ describe('ConversationService.getMessages (seq pagination)', () => {
   // Mimics find(query).sort(spec).limit(n).lean() over the in-memory store
   const mockMessageModel = {
     find: jest.fn(
-      (query: { conversationId: Types.ObjectId; seq?: { $lt: number } }) => {
+      (query: {
+        conversationId: Types.ObjectId;
+        seq?: { $lt?: number; $gt?: number };
+      }) => {
         const before = query.seq?.$lt;
+        const after = query.seq?.$gt;
         const rows = store
           .filter((m) => m.conversationId.equals(query.conversationId))
-          .filter((m) => before === undefined || m.seq < before);
+          .filter((m) => before === undefined || m.seq < before)
+          .filter((m) => after === undefined || m.seq > after);
         return {
           sort: (spec: Record<string, 1 | -1>) => {
             lastSortSpec = spec;
@@ -102,6 +107,14 @@ describe('ConversationService.getMessages (seq pagination)', () => {
 
   const getPage = (limit: number, beforeSeq?: number) =>
     service.getMessages(conversationId.toString(), userId, limit, beforeSeq);
+  const getAfter = (limit: number, afterSeq: number) =>
+    service.getMessages(
+      conversationId.toString(),
+      userId,
+      limit,
+      undefined,
+      afterSeq,
+    );
 
   // Pages like use-messages.loadMore: beforeSeq = seq of the oldest message held
   const pageThroughAll = async (limit: number) => {
@@ -184,6 +197,87 @@ describe('ConversationService.getMessages (seq pagination)', () => {
 
     await expect(getPage(2)).rejects.toThrow(NotFoundException);
     expect(mockMessageModel.find).not.toHaveBeenCalled();
+  });
+
+  it('should hide gap fill from non-members with 404', async () => {
+    seed(3);
+    mockConversationModel.findOne.mockResolvedValue(null);
+
+    await expect(getAfter(2, 1)).rejects.toThrow(NotFoundException);
+    expect(mockMessageModel.find).not.toHaveBeenCalled();
+  });
+
+  describe('afterSeq (gap fill)', () => {
+    it('should return the messages right after afterSeq, oldest first', async () => {
+      seed(10);
+
+      const page = await getAfter(3, 4);
+
+      expect(mockMessageModel.find).toHaveBeenCalledWith({
+        conversationId,
+        seq: { $gt: 4 },
+      });
+      expect(lastSortSpec).toEqual({ seq: 1 });
+      expect(page.messages.map((m) => m.seq)).toEqual([5, 6, 7]);
+      expect(page.hasMore).toBe(true);
+    });
+
+    it('should return every newer message exactly once when paging on with the newest seq', async () => {
+      seed(8);
+      const seqs: number[] = [];
+      let afterSeq = 2;
+      let hasMore = true;
+      let pages = 0;
+      while (hasMore && pages < 10) {
+        const page = await getAfter(2, afterSeq);
+        seqs.push(...page.messages.map((m) => m.seq));
+        afterSeq = page.messages.at(-1)?.seq ?? afterSeq;
+        hasMore = page.hasMore;
+        pages++;
+      }
+
+      expect(seqs).toEqual([3, 4, 5, 6, 7, 8]);
+      expect(pages).toBe(3);
+    });
+
+    it('should return everything from the start with afterSeq 0', async () => {
+      seed(3);
+
+      const page = await getAfter(10, 0);
+
+      expect(page.messages.map((m) => m.seq)).toEqual([1, 2, 3]);
+      expect(page.hasMore).toBe(false);
+    });
+
+    it('should return nothing when afterSeq is the newest seq', async () => {
+      seed(3);
+
+      const page = await getAfter(10, 3);
+
+      expect(page.messages).toEqual([]);
+      expect(page.hasMore).toBe(false);
+    });
+
+    it.each([-1, 1.5])(
+      'should reject afterSeq %p with 400',
+      async (afterSeq) => {
+        seed(3);
+
+        await expect(getAfter(2, afterSeq)).rejects.toThrow(
+          BadRequestException,
+        );
+        expect(mockMessageModel.find).not.toHaveBeenCalled();
+      },
+    );
+
+    it('should reject beforeSeq together with afterSeq with 400', async () => {
+      seed(3);
+
+      await expect(
+        service.getMessages(conversationId.toString(), userId, 2, 3, 1),
+      ).rejects.toThrow(BadRequestException);
+      expect(mockMessageModel.find).not.toHaveBeenCalled();
+    });
   });
 });
 

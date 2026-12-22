@@ -25,6 +25,7 @@ describe('Send and group-change transactions (Real MongoDB replica set)', () => 
   let friendModel: Model<Friend>;
   let messageService: MessageService;
   let groupService: ConversationGroupService;
+  let conversationService: ConversationService;
 
   const realtime = { emitToUser: jest.fn() };
   const notifications = { notify: jest.fn().mockResolvedValue(undefined) };
@@ -59,7 +60,7 @@ describe('Send and group-change transactions (Real MongoDB replica set)', () => 
       notifications as any,
       connection,
     );
-    const conversationService = new ConversationService(
+    conversationService = new ConversationService(
       conversationModel as any,
       messageModel as any,
       userModel as any,
@@ -473,5 +474,50 @@ describe('Send and group-change transactions (Real MongoDB replica set)', () => 
       const added = stored.find((m) => m.system?.action === 'members_added');
       expect(lastReadSeqOf(conversation!, chi)).toBe(added!.seq - 1);
     }, 60000);
+  });
+
+  it('gap fill (afterSeq) after concurrent sends returns every message once, in seq order', async () => {
+    const [a, b, c] = await Promise.all(
+      ['gapA', 'gapB', 'gapC'].map(createUser),
+    );
+    const groupId = await createGroup(a, b, c);
+
+    // 3 senders at once: seq is assigned in the transaction, not by arrival
+    await Promise.all(
+      Array.from({ length: 25 }, (_, i) =>
+        send(groupId, [a, b, c][i % 3], `m${i}`),
+      ),
+    );
+    await expectContiguous(groupId, 25);
+
+    // The client held 1..7 and pages on with the newest seq it received
+    const seqs: number[] = [];
+    let afterSeq = 7;
+    let hasMore = true;
+    while (hasMore) {
+      const page = await conversationService.getMessages(
+        groupId.toString(),
+        c.toString(),
+        5,
+        undefined,
+        afterSeq,
+      );
+      seqs.push(...page.messages.map((m) => m.seq));
+      afterSeq = (page.messages.at(-1)?.seq as number) ?? afterSeq;
+      hasMore = page.hasMore;
+    }
+    expect(seqs).toEqual(Array.from({ length: 18 }, (_, i) => i + 8));
+
+    // A non-member gets nothing
+    const outsider = await createUser('gapOut');
+    await expect(
+      conversationService.getMessages(
+        groupId.toString(),
+        outsider.toString(),
+        5,
+        undefined,
+        0,
+      ),
+    ).rejects.toThrow(HttpException);
   });
 });

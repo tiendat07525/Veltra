@@ -5,8 +5,9 @@ import type { Message, MessagesResponse, ReactionUpdate } from '@/types/message'
 
 type SendResult = { success: boolean; message: string; data?: Message };
 
-const { getMessages, sendMessage, revokeMessage, setReaction, removeReaction, markAsSeen, upload, classifyFile, handlers } = vi.hoisted(() => ({
+const { getMessages, getMessagesAfter, sendMessage, revokeMessage, setReaction, removeReaction, markAsSeen, upload, classifyFile, handlers } = vi.hoisted(() => ({
   getMessages: vi.fn<(id: string, limit?: number, beforeSeq?: number) => Promise<MessagesResponse>>(),
+  getMessagesAfter: vi.fn<(id: string, afterSeq: number, limit?: number) => Promise<MessagesResponse>>(),
   sendMessage: vi.fn<(p: { clientMsgId: string; content?: string; conversationId?: string }) => Promise<SendResult>>(),
   revokeMessage: vi.fn<(id: string) => Promise<unknown>>(),
   setReaction: vi.fn<(id: string, emoji: string) => Promise<ReactionUpdate>>(),
@@ -17,7 +18,7 @@ const { getMessages, sendMessage, revokeMessage, setReaction, removeReaction, ma
   handlers: new Map<string, (payload: unknown) => void>(),
 }));
 vi.mock('@/services/api/message.service', () => ({
-  messageService: { getMessages, sendMessage, revokeMessage, setReaction, removeReaction },
+  messageService: { getMessages, getMessagesAfter, sendMessage, revokeMessage, setReaction, removeReaction },
 }));
 vi.mock('@/services/api/conversation.service', () => ({ conversationService: { markAsSeen } }));
 vi.mock('@/services/api/attachment.service', () => ({ attachmentService: { upload }, classifyFile }));
@@ -62,6 +63,7 @@ const renderLoaded = async (first: MessagesResponse) => {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  getMessagesAfter.mockReset();
   vi.spyOn(console, 'error').mockImplementation(() => undefined);
 });
 afterEach(() => {
@@ -562,30 +564,49 @@ describe('useMessages: resync', () => {
     expect(result.current.messages[0]).toMatchObject({ isRevoked: true, content: 'Đã thu hồi' });
   });
 
-  it('reads pages back until it covers what is held, and keeps the older page state', async () => {
+  it('newest page does not meet what is held: reads forward from the last held seq until it does', async () => {
     const { result } = await renderLoaded(page(range(51, 100), true));
-    getMessages
-      .mockResolvedValueOnce(page(range(131, 180), true))
-      .mockResolvedValueOnce(page(range(81, 130), true))
-      .mockResolvedValueOnce(page(range(31, 80), true));
     getMessages.mockClear();
+    getMessages.mockResolvedValueOnce(page(range(131, 180), true));
+    getMessagesAfter.mockResolvedValueOnce(page(range(101, 180)));
     await reconnect();
-    expect(getMessages.mock.calls.map((c) => c[2])).toEqual([undefined, 131, 81]);
-    expect(seqs(result.current.messages)).toEqual(seqs(range(31, 180)));
+    expect(getMessages.mock.calls).toEqual([['c1', 50]]);
+    expect(getMessagesAfter.mock.calls).toEqual([['c1', 100, 100]]);
+    expect(seqs(result.current.messages)).toEqual(seqs(range(51, 180)));
     expect(result.current.hasMore).toBe(true);
+    expect(onSeen).toHaveBeenLastCalledWith('c1', 180);
   });
 
-  it('too far behind: keeps the newest pages only, and an older page on the way is dropped', async () => {
+  it('newest page meets what is held: no forward read', async () => {
+    const { result } = await renderLoaded(page(range(51, 100), true));
+    getMessages.mockResolvedValueOnce(page(range(101, 150), true));
+    await reconnect();
+    expect(getMessagesAfter).not.toHaveBeenCalled();
+    expect(seqs(result.current.messages)).toEqual(seqs(range(51, 150)));
+  });
+
+  it('too far behind (5 pages forward do not reach the newest): keeps the newest page only, and an older page on the way is dropped', async () => {
     const { result } = await renderLoaded(page(range(51, 100), true));
     const older = deferred<MessagesResponse>();
     getMessages.mockReturnValueOnce(older.promise);
     act(() => void result.current.loadMore());
-    for (let to = 1000; to > 800; to -= 50) getMessages.mockResolvedValueOnce(page(range(to - 49, to), true));
+    getMessages.mockResolvedValueOnce(page(range(951, 1000), true));
+    for (let from = 101; from < 600; from += 100) getMessagesAfter.mockResolvedValueOnce(page(range(from, from + 99), true));
     await reconnect();
-    expect(seqs(result.current.messages)).toEqual(seqs(range(801, 1000)));
+    expect(getMessagesAfter.mock.calls.map((c) => c[1])).toEqual([100, 200, 300, 400, 500]);
+    expect(seqs(result.current.messages)).toEqual(seqs(range(951, 1000)));
     expect(result.current).toMatchObject({ hasMore: true, loadingMore: false });
     await act(async () => older.resolve(page(range(1, 50))));
-    expect(result.current.messages[0].seq).toBe(801);
+    expect(result.current.messages[0].seq).toBe(951);
+    expect(result.current.hasMore).toBe(true);
+  });
+
+  it('an empty history takes the newest page as it is', async () => {
+    const { result } = await renderLoaded(page([]));
+    getMessages.mockResolvedValueOnce(page(range(301, 350), true));
+    await reconnect();
+    expect(getMessagesAfter).not.toHaveBeenCalled();
+    expect(seqs(result.current.messages)).toEqual(seqs(range(301, 350)));
     expect(result.current.hasMore).toBe(true);
   });
 
@@ -655,17 +676,31 @@ describe('useMessages: resync', () => {
   });
 
   describe('gap', () => {
-    it('asks for a message that never came, once', async () => {
+    it('asks for the messages after the last one held without a gap, once', async () => {
       const { result } = await renderLoaded(page(range(1, 2)));
       vi.useFakeTimers();
       getMessages.mockClear();
-      getMessages.mockResolvedValueOnce(page(range(1, 5)));
+      getMessagesAfter.mockResolvedValueOnce(page(range(3, 5)));
       emit('message:new', { message: msg({ seq: 5 }) });
       await act(() => vi.advanceTimersByTimeAsync(400));
-      expect(getMessages).not.toHaveBeenCalled();
+      expect(getMessagesAfter).not.toHaveBeenCalled();
       await act(() => vi.advanceTimersByTimeAsync(200));
       expect(seqs(result.current.messages)).toEqual([1, 2, 3, 4, 5]);
-      expect(getMessages).toHaveBeenCalledTimes(1);
+      expect(getMessagesAfter.mock.calls).toEqual([['c1', 2, 100]]);
+      expect(getMessages).not.toHaveBeenCalled();
+    });
+
+    it('pages forward with the newest seq received until there is no more', async () => {
+      const { result } = await renderLoaded(page(range(1, 2)));
+      vi.useFakeTimers();
+      getMessagesAfter
+        .mockResolvedValueOnce(page(range(3, 102), true))
+        .mockResolvedValueOnce(page(range(103, 202), true))
+        .mockResolvedValueOnce(page(range(203, 250)));
+      emit('message:new', { message: msg({ seq: 250 }) });
+      await act(() => vi.advanceTimersByTimeAsync(600));
+      expect(getMessagesAfter.mock.calls.map((c) => c[1])).toEqual([2, 102, 202]);
+      expect(seqs(result.current.messages)).toEqual(seqs(range(1, 250)));
     });
 
     it('does not ask when the missing one comes by itself', async () => {
@@ -676,20 +711,18 @@ describe('useMessages: resync', () => {
       await act(() => vi.advanceTimersByTimeAsync(300));
       emit('message:new', { message: msg({ seq: 3 }) });
       await act(() => vi.advanceTimersByTimeAsync(5000));
-      expect(getMessages).not.toHaveBeenCalled();
+      expect(getMessagesAfter).not.toHaveBeenCalled();
     });
 
     it('does not ask again and again for one the server does not have', async () => {
       await renderLoaded(page(range(1, 2)));
       vi.useFakeTimers();
-      getMessages.mockClear();
-      getMessages.mockResolvedValue(page([...range(1, 2), msg({ seq: 4 })]));
+      getMessagesAfter.mockResolvedValue(page([msg({ seq: 4 })]));
       emit('message:new', { message: msg({ seq: 4 }) });
       await act(() => vi.advanceTimersByTimeAsync(5000));
       emit('message:new', { message: msg({ seq: 5 }) });
       await act(() => vi.advanceTimersByTimeAsync(5000));
-      expect(getMessages).toHaveBeenCalledTimes(1);
-      getMessages.mockReset();
+      expect(getMessagesAfter).toHaveBeenCalledTimes(1);
     });
   });
 });
@@ -835,5 +868,31 @@ describe('useMessages: marked seen only while viewing', () => {
     rerender({ conv: 'c2', view: true });
     await waitFor(() => expect(ids(result.current.messages)).toEqual(['id-7']));
     expect(onSeen.mock.calls).toEqual([['c2', 7]]);
+  });
+});
+
+describe('useMessages: unsent messages and the connection', () => {
+  it('socket connect sends again a message that gave up on network errors; "Xóa" drops a failed one', async () => {
+    const { result } = await renderLoaded(page([msg({ seq: 1 })]));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    sendMessage.mockRejectedValue(new Error('Network Error'));
+    act(() => result.current.sendMessage('a'));
+    await act(() => vi.advanceTimersByTimeAsync(40_000));
+    expect(result.current.messages[1].status).toBe('failed');
+
+    sendMessage.mockReset();
+    sendMessage.mockReturnValueOnce(new Promise(() => undefined));
+    getMessages.mockResolvedValueOnce(page([msg({ seq: 1 })]));
+    await act(async () => handlers.get('connect')!(undefined));
+    expect(sendMessage).toHaveBeenCalledTimes(1);
+    expect(result.current.messages[1].status).toBe('sending');
+
+    sendMessage.mockRejectedValueOnce(httpError(400));
+    act(() => result.current.sendMessage('b'));
+    await act(() => vi.advanceTimersByTimeAsync(10));
+    const refused = result.current.messages[2];
+    expect(refused.status).toBe('failed');
+    act(() => result.current.discardMessage(refused.clientMsgId!));
+    expect(result.current.messages.map((m) => m.content)).toEqual(['x', 'a']);
   });
 });

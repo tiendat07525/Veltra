@@ -142,6 +142,7 @@ export const ChatTab: React.FC<ChatTabProps> = ({
             })
           }
           onRetryMessage={chat.messagesHook.retryMessage}
+          onDiscardMessage={chat.messagesHook.discardMessage}
           onBackMobile={() => setMobileViewChat(false)}
           currentUserId={chat.currentUser?._id || ''}
           messagesError={chat.messagesHook.error}
