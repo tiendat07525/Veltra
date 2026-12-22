@@ -233,6 +233,7 @@ export function VeltraClientApp() {
             initialTab={contactsTab}
             onStartChat={handleStartChatFromContact}
             onlineIds={chat.presence.onlineIds}
+            lastSeenById={chat.presence.lastSeenById}
           />
         )}
 

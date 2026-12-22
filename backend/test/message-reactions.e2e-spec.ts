@@ -41,7 +41,8 @@ describe('Message reactions (Real MongoDB replica set)', () => {
       messageModel as any,
       conversationModel as any,
       realtime as any,
-      {} as any,
+      // revokeMessage drops a pin of the message (none in these tests)
+      { dropPin: () => Promise.resolve(null) } as any,
       connection,
       attachments as any,
     );

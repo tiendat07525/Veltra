@@ -10,8 +10,11 @@ import { Connection, Model, Types } from 'mongoose';
 import {
   Conversation,
   ConversationDocument,
+  MAX_PINS,
+  PinnedMessage,
   computeUnreadCounts,
 } from './schemas/conversation.schema';
+import { replyPreview } from '../messages/message.rules';
 import {
   Message,
   MessageDocument,
@@ -55,6 +58,10 @@ interface GroupChange {
   addedIds?: Types.ObjectId[];
   // Stored notification for the users the change is about (sent after the events)
   notification?: { type: NotificationType; recipientIds: Types.ObjectId[] };
+  // Also for direct conversations (pins); group changes match groups only
+  anyType?: boolean;
+  // 409 text when `filter` no longer matches
+  conflictMessage?: string;
 }
 
 /**
@@ -353,6 +360,154 @@ export class ConversationGroupService {
     });
   }
 
+  /**
+   * Pin a message of the conversation (any member, direct or group): at most MAX_PINS, not a
+   * system or revoked message. Stored with a system message "X đã ghim một tin nhắn" in one
+   * transaction (like a group change), then conversation:updated + message:new. Pinning a message
+   * that is already pinned changes nothing. Answers the stored conversation.
+   */
+  async pinMessage(conversationId: string, messageId: string, userId: string) {
+    const { conversation, messageObjectId } = await this.findForPin(
+      conversationId,
+      messageId,
+      userId,
+    );
+    const message = await this.messageModel
+      .findOne({ _id: messageObjectId, conversationId: conversation._id })
+      .select('type isRevoked content attachments senderId seq')
+      .lean();
+    if (!message) {
+      throw new NotFoundException('Tin nhắn không tồn tại');
+    }
+    if (message.type === 'system') {
+      throw new BadRequestException('Không thể ghim tin hệ thống');
+    }
+    if (message.isRevoked) {
+      throw new BadRequestException('Tin nhắn này đã bị thu hồi');
+    }
+
+    const pins = conversation.pins ?? [];
+    if (pins.some((pin) => pin.messageId.equals(messageObjectId))) {
+      await conversation.populate(conversationUserPopulate());
+      return formatConversation(conversation);
+    }
+    if (pins.length >= MAX_PINS) {
+      throw new BadRequestException(
+        `Chỉ ghim được tối đa ${MAX_PINS} tin nhắn, hãy bỏ ghim bớt`,
+      );
+    }
+
+    const actorId = new Types.ObjectId(userId);
+    const nameOf = await this.displayNames([actorId]);
+    const pin: PinnedMessage = {
+      messageId: messageObjectId,
+      seq: message.seq,
+      senderId: message.senderId,
+      preview: replyPreview(message),
+      pinnedBy: actorId,
+      pinnedAt: new Date(),
+    };
+
+    const formatted = await this.applyGroupChange(conversation._id, {
+      actorId,
+      anyType: true,
+      // Still a member, still not pinned, still room for one more
+      filter: {
+        'participants.userId': actorId,
+        'pins.messageId': { $ne: messageObjectId },
+        [`pins.${MAX_PINS - 1}`]: { $exists: false },
+      },
+      update: { $push: { pins: pin } },
+      action: 'message_pinned',
+      targetIds: [],
+      content: `${nameOf(actorId)} đã ghim một tin nhắn`,
+      conflictMessage: 'Danh sách tin ghim vừa thay đổi, hãy thử lại',
+    });
+
+    // Revoked while the pin was being stored: revokeMessage may have looked for the pin
+    // before it existed, so it is dropped here
+    const revoked = await this.messageModel.exists({
+      _id: messageObjectId,
+      isRevoked: true,
+    });
+    if (revoked) {
+      return (
+        (await this.dropPin(conversation._id, messageObjectId)) ?? formatted
+      );
+    }
+    return formatted;
+  }
+
+  // Unpin (any member). Unpinning a message that is not pinned changes nothing; no system message.
+  async unpinMessage(
+    conversationId: string,
+    messageId: string,
+    userId: string,
+  ) {
+    const { conversation, messageObjectId } = await this.findForPin(
+      conversationId,
+      messageId,
+      userId,
+    );
+    const dropped = await this.dropPin(conversation._id, messageObjectId);
+    if (dropped) return dropped;
+    await conversation.populate(conversationUserPopulate());
+    return formatConversation(conversation);
+  }
+
+  /**
+   * Removes the pin of `messageId` (unpin, revoke). If one was removed: conversation:updated to
+   * the members of the stored conversation, after the write; returns the formatted conversation.
+   * null when there was no such pin.
+   */
+  async dropPin(conversationId: Types.ObjectId, messageId: Types.ObjectId) {
+    const updated = await this.conversationModel.findOneAndUpdate(
+      { _id: conversationId, 'pins.messageId': messageId },
+      { $pull: { pins: { messageId } } },
+      { new: true },
+    );
+    if (!updated) return null;
+
+    const memberIds = updated.participants
+      .map((participant) => participant.userId?.toString())
+      .filter((id): id is string => !!id);
+    await updated.populate(conversationUserPopulate());
+    const formatted = formatConversation(updated);
+    for (const memberId of memberIds) {
+      this.realtimeService.emitToUser(memberId, 'conversation:updated', {
+        conversation: formatted,
+      });
+    }
+    return formatted;
+  }
+
+  // Conversation (direct or group) the user belongs to, for a pin change
+  private async findForPin(
+    conversationId: string,
+    messageId: string,
+    userId: string,
+  ) {
+    if (!Types.ObjectId.isValid(conversationId)) {
+      throw new BadRequestException('Conversation ID không hợp lệ');
+    }
+    if (!Types.ObjectId.isValid(messageId)) {
+      throw new BadRequestException('Message ID không hợp lệ');
+    }
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('User ID không hợp lệ');
+    }
+    const conversation = await this.conversationModel.findOne({
+      _id: new Types.ObjectId(conversationId),
+      'participants.userId': new Types.ObjectId(userId),
+    });
+    if (!conversation) {
+      throw new NotFoundException(
+        'Conversation không tồn tại hoặc bạn không có quyền truy cập',
+      );
+    }
+    return { conversation, messageObjectId: new Types.ObjectId(messageId) };
+  }
+
   // Group the user belongs to; 404 for a direct conversation, a missing group or a non-member
   private async findGroupForMember(conversationId: string, userId: string) {
     if (!Types.ObjectId.isValid(conversationId)) {
@@ -416,13 +571,19 @@ export class ConversationGroupService {
     const { conversation, message } = await this.connection.transaction(
       async (session) => {
         const counter = await this.conversationModel.findOneAndUpdate(
-          { _id: conversationId, type: 'group', ...change.filter },
+          {
+            _id: conversationId,
+            ...(change.anyType ? {} : { type: 'group' }),
+            ...change.filter,
+          },
           { ...change.update, $inc: { lastSeq: 1 } },
           { new: true, session },
         );
         if (!counter) {
           // Checked just before; another request changed the group in between
-          throw new ConflictException('Nhóm vừa thay đổi, hãy thử lại');
+          throw new ConflictException(
+            change.conflictMessage ?? 'Nhóm vừa thay đổi, hãy thử lại',
+          );
         }
         const seq = counter.lastSeq;
 

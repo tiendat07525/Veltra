@@ -748,9 +748,10 @@ describe('FULLAUDIT-010: Direct Conversation Deduplication & Concurrency Protect
         return errors.filter((e) => e.property === 'clientMsgId');
       };
 
-      it('should accept a UUIDv7 or no value', async () => {
+      it('should accept a UUIDv7 and require it', async () => {
         expect(await errorsFor(clientMsgId)).toHaveLength(0);
-        expect(await errorsFor(undefined)).toHaveLength(0);
+        expect(await errorsFor(undefined)).toHaveLength(1);
+        expect(await errorsFor(null)).toHaveLength(1);
       });
 
       it('should reject a UUIDv4, a non-string and garbage', async () => {
@@ -901,7 +902,7 @@ describe('FULLAUDIT-010: Direct Conversation Deduplication & Concurrency Protect
       expect(mockRealtimeService.emitToUser).not.toHaveBeenCalled();
     });
 
-    it('should define a unique, non-partial (conversationId, seq) index and keep the createdAt index', () => {
+    it('should define a unique, non-partial (conversationId, seq) index and no longer the createdAt one', () => {
       const indexes = MessageSchema.indexes();
       const seqIndex = indexes.find(([fields]) => (fields as any).seq === 1);
 
@@ -916,7 +917,7 @@ describe('FULLAUDIT-010: Direct Conversation Deduplication & Concurrency Protect
             (fields as any).conversationId === 1 &&
             (fields as any).createdAt === -1,
         ),
-      ).toBe(true);
+      ).toBe(false);
     });
 
     it('should default lastSeq and lastReadSeq to 0', () => {

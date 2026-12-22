@@ -21,6 +21,8 @@ type Ack<T = undefined> =
 interface PresenceEvent {
   userId: string;
   status: 'online' | 'offline';
+  // offline only: when it was stored (ISO UTC)
+  lastSeenAt?: string;
 }
 
 interface TypingEvent {
@@ -39,6 +41,8 @@ interface TypingEvent {
  */
 export function usePresence(enabled: boolean, currentUserId: string | null, audienceKey = '') {
   const [onlineIds, setOnlineIds] = useState<Set<string>>(() => new Set());
+  // userId -> lastSeenAt from `presence` offline events (fresher than the lists read before them)
+  const [lastSeenById, setLastSeenById] = useState<Record<string, string>>({});
   // conversationId -> userIds typing there (never includes me)
   const [typingByConversation, setTypingByConversation] = useState<Record<string, string[]>>({});
 
@@ -92,6 +96,8 @@ export function usePresence(enabled: boolean, currentUserId: string | null, audi
 
     const handlePresence = (event: PresenceEvent) => {
       if (!event?.userId || event.userId === currentUserId) return;
+      const seenAt = event.status === 'offline' ? event.lastSeenAt : undefined;
+      if (seenAt) setLastSeenById((prev) => (prev[event.userId] === seenAt ? prev : { ...prev, [event.userId]: seenAt }));
       setOnlineIds((prev) => {
         const isOnline = prev.has(event.userId);
         if ((event.status === 'online') === isOnline) return prev;
@@ -195,6 +201,7 @@ export function usePresence(enabled: boolean, currentUserId: string | null, audi
 
   return {
     onlineIds,
+    lastSeenById,
     isOnline,
     typingByConversation,
     notifyTyping,

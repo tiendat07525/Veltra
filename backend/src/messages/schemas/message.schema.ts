@@ -9,7 +9,8 @@ export type SystemAction =
   | 'member_removed'
   | 'owner_transferred'
   | 'members_added'
-  | 'group_renamed';
+  | 'group_renamed'
+  | 'message_pinned';
 
 @Schema({ _id: false })
 export class SystemEvent {
@@ -21,6 +22,7 @@ export class SystemEvent {
       'owner_transferred',
       'members_added',
       'group_renamed',
+      'message_pinned',
     ],
     required: true,
   })
@@ -312,11 +314,6 @@ export function toMessagePayload(message: MessageDocument) {
     updatedAt: raw.updatedAt,
   };
 }
-
-MessageSchema.index({
-  conversationId: 1,
-  createdAt: -1,
-});
 
 // One stored message per (conversation, sender, clientMsgId), so a retried send never duplicates.
 // Partial: legacy messages have no clientMsgId and stay out of the index (no backfill needed).

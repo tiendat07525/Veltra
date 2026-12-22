@@ -7,10 +7,12 @@ import {
   Patch,
   Post,
   Delete,
+  Put,
   Query,
   Req,
   UseGuards,
 } from '@nestjs/common';
+import { Throttle } from '@nestjs/throttler';
 import { JwtAuthGuard } from 'src/auth/jwt-auth.guard';
 import type { AuthenticatedRequest } from 'src/auth/authenticated-request';
 
@@ -52,6 +54,50 @@ export class ConversationController {
     return {
       conversations,
     };
+  }
+
+  // Messages of this conversation whose text contains q (case and accents ignored), newest first
+  @Get(':conversationId/messages/search')
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  async searchMessages(
+    @Param('conversationId') conversationId: string,
+    @Query('q') q: unknown,
+    @Query('beforeSeq', new ParseIntPipe({ optional: true }))
+    beforeSeq: number | undefined,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const userId = req.user._id.toString();
+
+    return this.conversationsService.searchMessages(
+      conversationId,
+      userId,
+      q,
+      beforeSeq,
+    );
+  }
+
+  @Put(':conversationId/pins/:messageId')
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  async pinMessage(
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const userId = req.user._id.toString();
+
+    return this.groupService.pinMessage(conversationId, messageId, userId);
+  }
+
+  @Delete(':conversationId/pins/:messageId')
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  async unpinMessage(
+    @Param('conversationId') conversationId: string,
+    @Param('messageId') messageId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const userId = req.user._id.toString();
+
+    return this.groupService.unpinMessage(conversationId, messageId, userId);
   }
 
   @Get(':conversationId/messages')

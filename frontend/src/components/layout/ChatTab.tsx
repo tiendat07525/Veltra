@@ -201,6 +201,25 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               : undefined
           }
           callBusy={callBusy}
+          onPinMessage={async (messageId) => {
+            const id = chat.activeConversationId;
+            if (!id) return;
+            await chat.pinMessage(id, messageId).catch((err: unknown) => {
+              // Shown under the message
+              const apiErr = err as { response?: { data?: { message?: string } } };
+              throw new Error(apiErr?.response?.data?.message || 'Không thể ghim tin nhắn');
+            });
+          }}
+          onUnpinMessage={async (messageId) => {
+            const id = chat.activeConversationId;
+            if (!id) return;
+            await chat.unpinMessage(id, messageId).catch((err: unknown) => {
+              // Shown under the message or the pin bar
+              const apiErr = err as { response?: { data?: { message?: string } } };
+              throw new Error(apiErr?.response?.data?.message || 'Không thể bỏ ghim');
+            });
+          }}
+          lastSeenById={chat.presence.lastSeenById}
         />
       </div>
 

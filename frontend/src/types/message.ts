@@ -50,7 +50,8 @@ export type SystemAction =
   | 'member_removed'
   | 'owner_transferred'
   | 'members_added'
-  | 'group_renamed';
+  | 'group_renamed'
+  | 'message_pinned';
 
 export type AttachmentKind = 'image' | 'video' | 'audio' | 'file';
 

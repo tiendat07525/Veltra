@@ -158,6 +158,11 @@ export class User {
 
   lastSeen: Date;
 
+  // When presence last went offline (after the grace window); absent = not since this was added.
+  // Shown to the presence audience only (friends + co-members).
+  @Prop({ type: Date })
+  lastSeenAt?: Date;
+
   // Absent on users created before feature/user-settings: defaults are filled in when read
   @Prop({ type: UserSettingsSchema, default: () => ({}), select: false })
   settings?: UserSettings;

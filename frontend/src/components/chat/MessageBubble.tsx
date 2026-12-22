@@ -1,7 +1,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { AlertCircle, Pencil, Phone, PhoneMissed, PhoneOff, Reply, RotateCcw, SmilePlus, Video } from 'lucide-react';
+import { AlertCircle, Pencil, Phone, PhoneMissed, PhoneOff, Pin, PinOff, Reply, RotateCcw, SmilePlus, Video } from 'lucide-react';
 import { Conversation } from '@/types/conversation';
 import { Message, ReactionEmoji } from '@/types/message';
 import { formatTime } from '@/lib/utils';
@@ -37,6 +37,9 @@ interface MessageBubbleProps {
   onJumpToMessage?: (messageId: string, seq?: number) => void;
   // Briefly marked after a jump to it
   highlighted?: boolean;
+  // In the conversation's pin list; "Ghim" / "Bỏ ghim" (rejects with an Error shown under the bubble)
+  pinned?: boolean;
+  onTogglePin?: (msg: Message, pinned: boolean) => Promise<void>;
 }
 
 // senderId as a string, also when the server sent a populated / serialized object
@@ -72,8 +75,12 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onEdit,
   onJumpToMessage,
   highlighted = false,
+  pinned = false,
+  onTogglePin,
 }) => {
   const [revokeError, setRevokeError] = useState<string | null>(null);
+  const [pinError, setPinError] = useState<string | null>(null);
+  const [pinning, setPinning] = useState(false);
   const [reactError, setReactError] = useState<string | null>(null);
   // A reaction change is on the way: not optimistic, the buttons wait for the server
   const [reacting, setReacting] = useState(false);
@@ -94,7 +101,9 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   const canReply = canReplyTo(msg) && !!onReply;
   // By this device's clock, display only: the server checks the window again
   const canEdit = canEditMessage(msg, currentUserId) && !!onEdit;
-  const hasMenu = canRevoke || canReact || canReply || canEdit;
+  // Any member, any stored message except system notes and revoked ones (call records too)
+  const canPin = canReplyTo(msg) && !!onTogglePin;
+  const hasMenu = canRevoke || canReact || canReply || canEdit || canPin;
   const reactionGroups = groupReactions(msg.reactions, currentUserId);
   const mine = myReaction(msg.reactions, currentUserId);
   const callRecord = msg.type === 'call' && msg.call && !msg.isRevoked ? msg.call : null;
@@ -146,6 +155,21 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
     const p = conversation.participants.find((x) => String(x._id) === String(userId));
     return p?.displayName || p?.username || 'Người dùng';
   };
+
+  const togglePin = async () => {
+    if (!onTogglePin || pinning) return;
+    setPinError(null);
+    setPinning(true);
+    try {
+      await onTogglePin(msg, pinned);
+    } catch (err: unknown) {
+      setPinError(err instanceof Error && err.message ? err.message : pinned ? 'Không thể bỏ ghim' : 'Không thể ghim tin nhắn');
+    } finally {
+      setPinning(false);
+    }
+  };
+  const pinLabel = pinned ? 'Bỏ ghim' : 'Ghim';
+  const PinIcon = pinned ? PinOff : Pin;
 
   const handleRevoke = async () => {
     if (!onRevokeMessage) return;
@@ -352,6 +376,19 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 <Reply className="w-3.5 h-3.5" />
               </button>
             )}
+            {canPin && (
+              <button
+                type="button"
+                onClick={() => void togglePin()}
+                disabled={pinning}
+                aria-pressed={pinned}
+                className="p-1.5 text-fg-muted hover:text-fg hover:bg-surface-2 rounded-full transition-colors disabled:opacity-50"
+                title={pinned ? 'Bỏ ghim tin nhắn' : 'Ghim tin nhắn'}
+                aria-label={pinned ? 'Bỏ ghim tin nhắn' : 'Ghim tin nhắn'}
+              >
+                <PinIcon className="w-3.5 h-3.5" />
+              </button>
+            )}
             {canEdit && (
               <button
                 type="button"
@@ -423,6 +460,15 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           />
         </div>
       )}
+      {pinError && (
+        <div className={`flex ${isOwn ? 'justify-end' : 'justify-start'}`}>
+          <InlineError
+            message={pinError}
+            onDismiss={() => setPinError(null)}
+            className="mt-1 max-w-[75%] sm:max-w-[70%] md:max-w-[65%]"
+          />
+        </div>
+      )}
       {revokeError && (
         <div className="flex justify-end">
           <InlineError
@@ -449,7 +495,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                     closeMenu();
                     pick(emoji);
                   }}
-                  className={`p-1.5 justify-between ${canRevoke || canReply || canEdit ? 'border-b border-line' : ''}`}
+                  className={`p-1.5 justify-between ${canRevoke || canReply || canEdit || canPin ? 'border-b border-line' : ''}`}
                 />
               )}
               {canReply && (
@@ -463,6 +509,20 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
                 >
                   <Reply className="w-4 h-4" aria-hidden="true" />
                   Trả lời
+                </button>
+              )}
+              {canPin && (
+                <button
+                  type="button"
+                  disabled={pinning}
+                  onClick={() => {
+                    closeMenu();
+                    void togglePin();
+                  }}
+                  className="w-full min-h-11 px-4 flex items-center gap-3 text-sm font-medium text-fg hover:bg-surface-2 active:bg-surface-2 transition-colors disabled:opacity-50"
+                >
+                  <PinIcon className="w-4 h-4" aria-hidden="true" />
+                  {pinLabel}
                 </button>
               )}
               {canEdit && (

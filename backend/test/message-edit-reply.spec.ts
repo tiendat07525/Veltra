@@ -243,6 +243,7 @@ describe('Message reply rules', () => {
     const base = {
       conversationId: new Types.ObjectId().toString(),
       content: 'x',
+      clientMsgId: '0190a000-0000-7000-8000-000000000001',
     };
     expect(
       await validate(

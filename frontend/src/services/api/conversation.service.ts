@@ -1,6 +1,17 @@
 import api from './api';
 import { Conversation } from '@/types/conversation';
 
+// One result of searchMessages: enough to show it and jump to it
+export interface MessageSearchHit {
+  _id: string;
+  seq?: number;
+  senderId: string;
+  content?: string;
+  type?: string;
+  attachmentCount: number;
+  createdAt: string;
+}
+
 export const conversationService = {
 
   async getConversations(): Promise<Conversation[]> {
@@ -51,5 +62,28 @@ export const conversationService = {
   async transferOwnership(conversationId: string, userId: string): Promise<Conversation> {
     const res = await api.patch(`/conversation/${conversationId}/owner`, { userId });
     return res.data;
-  }
+  },
+
+  // Text / captions of this conversation containing q (case and accents ignored), newest first, 20 a page;
+  // the next page: beforeSeq = seq of the last hit
+  async searchMessages(
+    conversationId: string,
+    q: string,
+    beforeSeq?: number
+  ): Promise<{ messages: MessageSearchHit[]; hasMore: boolean }> {
+    const params: Record<string, string> = { q };
+    if (beforeSeq !== undefined) params.beforeSeq = String(beforeSeq);
+    const res = await api.get(`/conversation/${conversationId}/messages/search`, { params });
+    return res.data;
+  },
+
+  // Both answer the stored conversation (pins included), applied like conversation:updated
+  async pinMessage(conversationId: string, messageId: string): Promise<Conversation> {
+    const res = await api.put(`/conversation/${conversationId}/pins/${messageId}`);
+    return res.data;
+  },
+  async unpinMessage(conversationId: string, messageId: string): Promise<Conversation> {
+    const res = await api.delete(`/conversation/${conversationId}/pins/${messageId}`);
+    return res.data;
+  },
 };

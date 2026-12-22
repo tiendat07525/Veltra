@@ -1,12 +1,14 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import { ArrowLeft, MessageSquare } from 'lucide-react';
 import { Conversation, ConversationParticipant } from '@/types/conversation';
 import { Message, ReactionEmoji } from '@/types/message';
 import { ImageViewerModal } from './ImageViewerModal';
 import { ChatHeader } from './ChatHeader';
-import { MessageList } from './MessageList';
+import { MessageList, MessageListHandle } from './MessageList';
+import { MessageSearch } from './MessageSearch';
+import { PinBar } from './PinBar';
 import { ChatInput } from './ChatInput';
 import { OfflineNotice } from './OfflineNotice';
 import { InlineError } from '@/components/ui/InlineError';
@@ -51,6 +53,11 @@ interface ChatWindowProps {
   // Direct conversations: start a call (header button, "Gọi lại" on call records)
   onStartCall?: (media: CallMedia) => void;
   callBusy?: boolean;
+  // Pin / unpin a message; reject with an Error shown where it was asked
+  onPinMessage?: (messageId: string) => Promise<void>;
+  onUnpinMessage?: (messageId: string) => Promise<void>;
+  // Offline times heard over the socket (usePresence)
+  lastSeenById?: Record<string, string>;
 }
 
 // The open conversation: header, history, composer, and the image viewer they share
@@ -85,6 +92,9 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onDismissMuteError,
   onStartCall,
   callBusy = false,
+  onPinMessage,
+  onUnpinMessage,
+  lastSeenById,
 }) => {
   const [viewer, setViewer] = useState<{ url: string; name: string } | null>(null);
   // "Trả lời" / "Sửa" picked on a message of this conversation (switching conversation drops it)
@@ -95,6 +105,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   // Dropped once the message is revoked (no reply to it, no edit of it)
   const live = active ? messages.find((m) => m._id === active.message._id) : undefined;
   const composing = active && live && !live.isRevoked ? { ...active, message: live } : null;
+  // Search panel of this conversation (switching conversation closes it)
+  const [searchFor, setSearchFor] = useState<string | null>(null);
+  const searchOpen = !!conversation && searchFor === conversation._id;
+  const listRef = useRef<MessageListHandle>(null);
+  const pins = conversation?.pins;
+  const pinnedIds = useMemo(() => new Set((pins ?? []).map((p) => p.messageId)), [pins]);
 
   const nameOf = (userId: string) => {
     if (String(userId) === String(currentUserId)) return 'Bạn';
@@ -146,8 +162,31 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onToggleMute={onToggleMute}
         onStartCall={onStartCall}
         callDisabled={callBusy}
+        lastSeenById={lastSeenById}
+        onToggleSearch={() => setSearchFor(searchOpen ? null : conversation._id)}
+        searchOpen={searchOpen}
       />
       <InlineError message={muteError} onDismiss={onDismissMuteError} className="mx-4 mt-2 shrink-0" />
+      {searchOpen && (
+        <MessageSearch
+          key={conversation._id}
+          conversationId={conversation._id}
+          nameOf={nameOf}
+          onJump={(messageId, seq) => {
+            setSearchFor(null);
+            listRef.current?.jumpTo(messageId, seq, 'Không tìm thấy tin nhắn');
+          }}
+          onClose={() => setSearchFor(null)}
+        />
+      )}
+      {!!pins?.length && onUnpinMessage && (
+        <PinBar
+          pins={pins}
+          nameOf={nameOf}
+          onJump={(pin) => listRef.current?.jumpTo(pin.messageId, pin.seq, 'Không tìm thấy tin nhắn')}
+          onUnpin={onUnpinMessage}
+        />
+      )}
 
       <MessageList
         conversation={conversation}
@@ -171,6 +210,13 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             ? (message) => setCompose({ conversationId: conversation._id, mode: 'edit', message })
             : undefined
         }
+        pinnedIds={pinnedIds}
+        onTogglePin={
+          onPinMessage && onUnpinMessage
+            ? (message, pinned) => (pinned ? onUnpinMessage(message._id) : onPinMessage(message._id))
+            : undefined
+        }
+        handleRef={listRef}
       />
 
       <OfflineNotice />

@@ -249,6 +249,13 @@ export function useConversations(enabled: boolean = true, currentUserId: string 
   const transferOwner = async (conversationId: string, userId: string) =>
     applyGroup(await conversationService.transferOwnership(conversationId, userId));
 
+  // Any member, direct or group; the response is the stored conversation (pins included)
+  const pinMessage = async (conversationId: string, messageId: string) =>
+    applyGroup(await conversationService.pinMessage(conversationId, messageId));
+
+  const unpinMessage = async (conversationId: string, messageId: string) =>
+    applyGroup(await conversationService.unpinMessage(conversationId, messageId));
+
   const leaveGroup = async (conversationId: string) => {
     await conversationService.leaveGroup(conversationId);
     setConversations((prev) => prev.filter((c) => c._id !== conversationId));
@@ -308,6 +315,8 @@ export function useConversations(enabled: boolean = true, currentUserId: string 
     addMembers,
     removeMember,
     transferOwner,
+    pinMessage,
+    unpinMessage,
     leaveGroup,
     getConversationDisplayName,
     setConversations,

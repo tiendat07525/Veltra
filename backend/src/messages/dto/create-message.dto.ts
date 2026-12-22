@@ -80,10 +80,9 @@ export class CreateMessageDto {
   @Type(() => AttachmentRefDto)
   attachments?: AttachmentRefDto[];
 
-  // Optional while clients from before this change are still open; the current frontend always sends it
-  @IsOptional()
+  // Required: a retried send with the same id is stored once (message_logic.md §1)
   @IsUUID('7')
-  clientMsgId?: string;
+  clientMsgId: string;
 
   // The message this one replies to (same conversation, not a system message, not revoked)
   @IsOptional()

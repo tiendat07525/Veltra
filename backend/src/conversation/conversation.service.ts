@@ -35,6 +35,12 @@ import {
   formatConversation,
   formatLeanConversation,
 } from './conversation.format';
+import { accentInsensitiveRegex } from '../common/accent-insensitive';
+
+// Message search (searchMessages): results per page, longest query, time limit of one query
+export const SEARCH_PAGE_SIZE = 20;
+export const SEARCH_MAX_LENGTH = 100;
+const SEARCH_MAX_TIME_MS = 3000;
 
 /**
  * Conversations as a whole: create (direct / group), list, history, seen, delete.
@@ -343,6 +349,81 @@ export class ConversationService {
     }
 
     return { messages, hasMore };
+  }
+
+  /**
+   * Search inside one conversation (members only): text and captions containing `query`, case and
+   * accents ignored (accentInsensitiveRegex, like user search); revoked and system messages are
+   * skipped. Newest first, SEARCH_PAGE_SIZE per page; the next page uses beforeSeq = the last seq
+   * returned. Scans this conversation only (`{ conversationId, seq }` index), bounded by maxTimeMS.
+   */
+  async searchMessages(
+    conversationId: string,
+    userId: string,
+    query: unknown,
+    beforeSeq?: number,
+  ) {
+    if (!Types.ObjectId.isValid(conversationId)) {
+      throw new BadRequestException('Conversation ID không hợp lệ');
+    }
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('User ID không hợp lệ');
+    }
+    if (typeof query !== 'string' || query.trim().length > SEARCH_MAX_LENGTH) {
+      throw new BadRequestException('Từ khóa tìm kiếm không hợp lệ');
+    }
+    const pattern = accentInsensitiveRegex(query);
+    if (!pattern) {
+      throw new BadRequestException('Hãy nhập từ khóa tìm kiếm');
+    }
+    if (
+      beforeSeq !== undefined &&
+      (!Number.isInteger(beforeSeq) || beforeSeq < 1)
+    ) {
+      throw new BadRequestException('beforeSeq không hợp lệ');
+    }
+
+    const conversation = await this.conversationModel.exists({
+      _id: new Types.ObjectId(conversationId),
+      'participants.userId': new Types.ObjectId(userId),
+    });
+    if (!conversation) {
+      throw new NotFoundException(
+        'Conversation không tồn tại hoặc bạn không có quyền truy cập',
+      );
+    }
+
+    const rows = await this.messageModel
+      .find({
+        conversationId: new Types.ObjectId(conversationId),
+        ...(beforeSeq !== undefined ? { seq: { $lt: beforeSeq } } : {}),
+        type: { $ne: 'system' },
+        isRevoked: { $ne: true },
+        content: pattern,
+      })
+      .sort({ seq: -1 })
+      .limit(SEARCH_PAGE_SIZE + 1)
+      .select('_id seq senderId content type attachments createdAt')
+      .maxTimeMS(SEARCH_MAX_TIME_MS)
+      .lean();
+
+    const hasMore = rows.length > SEARCH_PAGE_SIZE;
+    const messages = rows.slice(0, SEARCH_PAGE_SIZE).map((msg) => ({
+      _id: msg._id.toString(),
+      seq: msg.seq,
+      senderId: msg.senderId?.toString(),
+      content: msg.content,
+      type: msg.type,
+      // Files only as a count: the result shows the text
+      attachmentCount: msg.attachments?.length ?? 0,
+      createdAt: msg.createdAt,
+    }));
+    return { messages, hasMore };
+  }
+
+  // Pin removed (unpin, revoke): see ConversationGroupService.dropPin
+  dropPin(conversationId: Types.ObjectId, messageId: Types.ObjectId) {
+    return this.groupService.dropPin(conversationId, messageId);
   }
 
   async markAsSeen(conversationId: string, userId: string, upToSeq?: number) {

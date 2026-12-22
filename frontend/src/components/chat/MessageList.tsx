@@ -1,7 +1,7 @@
 'use client';
 
 import type { CallMedia } from '@/types/call';
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Loader2, MessageSquare, RefreshCw } from 'lucide-react';
 import { Conversation } from '@/types/conversation';
 import { Message, ReactionEmoji } from '@/types/message';
@@ -29,6 +29,16 @@ interface MessageListProps {
   onCallAgain?: (media: CallMedia) => void;
   onReplyMessage?: (msg: Message) => void;
   onEditMessage?: (msg: Message) => void;
+  // Ids of the pinned messages, and pin / unpin (undefined: no pin actions)
+  pinnedIds?: ReadonlySet<string>;
+  onTogglePin?: (msg: Message, pinned: boolean) => Promise<void>;
+  // Lets the chat window show a message picked in search or the pin bar
+  handleRef?: React.Ref<MessageListHandle>;
+}
+
+export interface MessageListHandle {
+  // Scrolls to the message (reading older pages while needed); notFoundText is shown if it is not found
+  jumpTo: (messageId: string, seq?: number, notFoundText?: string) => void;
 }
 
 // A quoted message older than what is held: at most this many older pages are read to find it
@@ -59,6 +69,9 @@ export const MessageList: React.FC<MessageListProps> = ({
   onCallAgain,
   onReplyMessage,
   onEditMessage,
+  pinnedIds,
+  onTogglePin,
+  handleRef,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -103,7 +116,7 @@ export const MessageList: React.FC<MessageListProps> = ({
   }, [messages, loadingMore]);
 
   // Clicked quote: scroll to the original, reading older pages until it is held (or give up with a notice)
-  const jumpRef = useRef<{ messageId: string; seq?: number; pages: number } | null>(null);
+  const jumpRef = useRef<{ messageId: string; seq?: number; pages: number; notFoundText: string } | null>(null);
   const [highlight, setHighlight] = useState<{ conversationId: string; messageId: string } | null>(null);
   const [notice, setNotice] = useState<{ conversationId: string; text: string } | null>(null);
   const highlightedId = highlight?.conversationId === conversation._id ? highlight.messageId : null;
@@ -118,7 +131,9 @@ export const MessageList: React.FC<MessageListProps> = ({
     );
     if (found) {
       jumpRef.current = null;
-      found.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      // Found after reading older pages: far away, and the list was just moved to keep its place,
+      // so a smooth scroll would still be travelling when the highlight ends
+      found.scrollIntoView({ behavior: target.pages > 0 ? 'instant' : 'smooth', block: 'center' });
       setHighlight({ conversationId: conversation._id, messageId: target.messageId });
       return;
     }
@@ -131,15 +146,17 @@ export const MessageList: React.FC<MessageListProps> = ({
       return;
     }
     jumpRef.current = null;
-    setNotice({ conversationId: conversation._id, text: 'Không tìm thấy tin nhắn gốc' });
+    setNotice({ conversationId: conversation._id, text: target.notFoundText });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [messages, hasMoreMessages, loadingMore, loadingMessages, conversation._id]);
 
-  const jumpTo = (messageId: string, seq?: number) => {
-    jumpRef.current = { messageId, seq, pages: 0 };
+  const jumpTo = (messageId: string, seq?: number, notFoundText = 'Không tìm thấy tin nhắn gốc') => {
+    jumpRef.current = { messageId, seq, pages: 0, notFoundText };
     setNotice(null);
     continueJump();
   };
+
+  useImperativeHandle(handleRef, () => ({ jumpTo }));
 
   // Another page arrived (or the request ended): look again
   useEffect(() => {
@@ -264,6 +281,8 @@ export const MessageList: React.FC<MessageListProps> = ({
                     onReply={onReplyMessage}
                     onEdit={onEditMessage}
                     onJumpToMessage={jumpTo}
+                    pinned={!!msg._id && !!pinnedIds?.has(msg._id)}
+                    onTogglePin={onTogglePin}
                     highlighted={highlightedId === msg._id}
                   />
                   {receipts.direct?.messageId === msg._id && <DirectReceipt seen={receipts.direct.seen} />}
