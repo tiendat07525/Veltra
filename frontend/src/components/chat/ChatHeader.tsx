@@ -1,10 +1,12 @@
 'use client';
 
 import React from 'react';
-import { ArrowLeft, Bell, BellOff, Info, Phone, Video } from 'lucide-react';
+import { ArrowLeft, Bell, BellOff, Info, Phone, Search, Video } from 'lucide-react';
 import type { CallMedia } from '@/types/call';
 import { Conversation, ConversationParticipant } from '@/types/conversation';
 import { UserAvatar } from '@/components/ui/UserAvatar';
+import { formatLastSeen, newestTime } from '@/lib/last-seen';
+import { useNow } from '@/hooks/use-now';
 
 interface ChatHeaderProps {
   conversation: Conversation;
@@ -21,6 +23,11 @@ interface ChatHeaderProps {
   // Direct conversations: start a call; disabled while a call of mine is on screen
   onStartCall?: (media: CallMedia) => void;
   callDisabled?: boolean;
+  // Offline times heard over the socket this session (newer than the list's lastSeenAt)
+  lastSeenById?: Record<string, string>;
+  // "Tìm trong cuộc trò chuyện"
+  onToggleSearch?: () => void;
+  searchOpen?: boolean;
 }
 
 // Name, avatar and online state of the open conversation
@@ -36,11 +43,17 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   onToggleMute,
   onStartCall,
   callDisabled = false,
+  lastSeenById,
+  onToggleSearch,
+  searchOpen = false,
 }) => {
+  const now = useNow();
   const otherOnlineCount = conversation.participants.filter(
     (p) => p._id !== currentUserId && onlineIds?.has(p._id)
   ).length;
   const partnerOnline = !!partner && !!onlineIds?.has(partner._id);
+  // Direct only: "Hoạt động 5 phút trước", or "Ngoại tuyến" when unknown / older than a week
+  const lastSeen = partner ? formatLastSeen(newestTime(lastSeenById?.[partner._id], partner.lastSeenAt), now) : null;
 
   return (
     <header className="h-16 px-2 sm:px-4 flex items-center gap-2 sm:gap-3 border-b border-line bg-surface shrink-0">
@@ -70,10 +83,24 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
               }`
             : partnerOnline
               ? 'Đang hoạt động'
-              : 'Ngoại tuyến'}
+              : lastSeen || 'Ngoại tuyến'}
         </p>
       </div>
 
+      {onToggleSearch && (
+        <button
+          type="button"
+          onClick={onToggleSearch}
+          className={`p-2.5 rounded-xl transition-colors ${
+            searchOpen ? 'text-accent bg-accent-soft' : 'text-fg-muted hover:text-accent hover:bg-accent-soft'
+          }`}
+          title="Tìm trong cuộc trò chuyện"
+          aria-label="Tìm trong cuộc trò chuyện"
+          aria-pressed={searchOpen}
+        >
+          <Search className="w-5 h-5" />
+        </button>
+      )}
       {conversation.type === 'direct' && onStartCall && (
         <button
           type="button"

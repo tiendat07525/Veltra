@@ -366,10 +366,16 @@ describe('CreateMessageDto with attachments', () => {
     kind: 'image',
     name: 'a.png',
   });
+  // Every REST send carries a clientMsgId
   const errorsOf = async (body: object) =>
-    (await validate(plainToInstance(CreateMessageDto, body))).map(
-      (e) => e.property,
-    );
+    (
+      await validate(
+        plainToInstance(CreateMessageDto, {
+          clientMsgId: '0190a000-0000-7000-8000-000000000001',
+          ...body,
+        }),
+      )
+    ).map((e) => e.property);
 
   it('content is optional only when there are attachments', async () => {
     expect(
@@ -439,6 +445,7 @@ describe('MessageService with attachments', () => {
     findOneAndUpdate: jest.Mock;
     findByIdAndUpdate: jest.Mock;
   };
+  let dropPin: jest.Mock;
   let realtime: { emitToUser: jest.Mock };
   let attachments: { resolve: jest.Mock; destroy: jest.Mock };
   let service: MessageService;
@@ -478,6 +485,7 @@ describe('MessageService with attachments', () => {
       findByIdAndUpdate: jest.fn(),
     };
     realtime = { emitToUser: jest.fn() };
+    dropPin = jest.fn().mockResolvedValue(null);
     attachments = {
       resolve: jest.fn().mockResolvedValue([storedAttachment]),
       destroy: jest.fn(),
@@ -486,7 +494,7 @@ describe('MessageService with attachments', () => {
       messageModel as any,
       conversationModel as any,
       realtime as any,
-      {} as any,
+      { dropPin } as any,
       { transaction: (fn: (s: object) => unknown) => fn({}) } as any,
       attachments as any,
     );
@@ -646,6 +654,10 @@ describe('MessageService with attachments', () => {
       return Promise.resolve({});
     });
     attachments.destroy.mockImplementation(() => order.push('destroy'));
+    dropPin.mockImplementation(() => {
+      order.push('drop pin');
+      return Promise.resolve(null);
+    });
 
     await service.revokeMessage(message._id.toString(), me.toString());
 
@@ -659,7 +671,9 @@ describe('MessageService with attachments', () => {
       'unset reactions',
       'revoke quotes',
       'destroy',
+      'drop pin',
     ]);
+    expect(dropPin).toHaveBeenCalledWith(conversationId, message._id);
     expect(messageModel.updateMany).toHaveBeenCalledWith(
       { conversationId, 'replyTo.messageId': message._id },
       {

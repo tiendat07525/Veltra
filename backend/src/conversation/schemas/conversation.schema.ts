@@ -93,6 +93,47 @@ export class LastMessage {
 //=============================================================================================
 
 export const LastMessageSchema = SchemaFactory.createForClass(LastMessage);
+
+// A pinned message, copied when it was pinned (like a reply's quote): the pin bar needs no
+// message read. Removed when the message is unpinned or revoked.
+@Schema({ _id: false })
+export class PinnedMessage {
+  @Prop({ type: Types.ObjectId, ref: 'Message', required: true })
+  messageId: Types.ObjectId;
+
+  @Prop({ type: Number })
+  seq?: number;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  senderId: Types.ObjectId;
+
+  // replyPreview() of the message when it was pinned
+  @Prop({ type: String, required: true })
+  preview: string;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  pinnedBy: Types.ObjectId;
+
+  @Prop({ type: Date, required: true })
+  pinnedAt: Date;
+}
+
+export const PinnedMessageSchema = SchemaFactory.createForClass(PinnedMessage);
+
+// At most this many pinned messages per conversation
+export const MAX_PINS = 5;
+
+// What clients receive for pins: ids as strings, newest pin last
+export function toPinsPayload(pins?: PinnedMessage[] | null) {
+  return (pins ?? []).map((pin) => ({
+    messageId: pin.messageId.toString(),
+    ...(pin.seq !== undefined ? { seq: pin.seq } : {}),
+    senderId: pin.senderId.toString(),
+    preview: pin.preview,
+    pinnedBy: pin.pinnedBy.toString(),
+    pinnedAt: pin.pinnedAt,
+  }));
+}
 /**
  * Generates a deterministic canonical key for a direct conversation
  * between two distinct users regardless of participant ordering (minId:maxId).
@@ -196,14 +237,6 @@ export class Conversation {
   })
   lastMessageAt?: Date;
 
-  // RETIRED: no longer written or read; seen is computeSeenBy(). Kept until removed via the runbook.
-  @Prop({
-    type: [Types.ObjectId],
-    ref: 'User',
-    default: [],
-  })
-  seenBy: Types.ObjectId[];
-
   @Prop({
     type: LastMessageSchema,
     default: null,
@@ -217,13 +250,10 @@ export class Conversation {
   })
   lastSeq: number;
 
-  // RETIRED: no longer written or read; unread is computeUnreadCounts(). Kept until removed via the runbook.
-  @Prop({
-    type: Map,
-    of: Number,
-    default: {},
-  })
-  unreadCounts: Map<string, number>;
+  // Pinned messages, oldest pin first (≤ MAX_PINS); absent = none. Written only by
+  // ConversationGroupService.pinMessage / unpinMessage and MessageService.revokeMessage.
+  @Prop({ type: [PinnedMessageSchema], default: undefined })
+  pins?: PinnedMessage[];
 }
 
 export const ConversationSchema = SchemaFactory.createForClass(Conversation);

@@ -1,3 +1,4 @@
+import { Logger } from '@nestjs/common';
 import { Types } from 'mongoose';
 import {
   OFFLINE_GRACE_MS,
@@ -41,6 +42,8 @@ describe('PresenceService', () => {
   let friendModel: { find: jest.Mock };
   let conversationModel: { find: jest.Mock; findOne: jest.Mock };
   let realtimeService: { getServer: jest.Mock; emitToUser: jest.Mock };
+  let userModel: { updateOne: jest.Mock };
+  let order: string[];
   let service: PresenceService;
 
   beforeEach(() => {
@@ -63,9 +66,18 @@ describe('PresenceService', () => {
       getServer: jest.fn(() => server),
       emitToUser: jest.fn(),
     };
+    order = [];
+    userModel = {
+      updateOne: jest.fn(() => {
+        order.push('write lastSeenAt');
+        return Promise.resolve({});
+      }),
+    };
+    realtimeService.emitToUser.mockImplementation(() => order.push('emit'));
     service = new PresenceService(
       friendModel as any,
       conversationModel as any,
+      userModel as any,
       realtimeService as any,
     );
   });
@@ -127,11 +139,43 @@ describe('PresenceService', () => {
     expect(realtimeService.emitToUser).not.toHaveBeenCalled();
 
     await jest.advanceTimersByTimeAsync(1);
+    const lastSeenAt = new Date(Date.now()).toISOString();
+    expect(realtimeService.emitToUser).toHaveBeenCalledWith(
+      friend.toString(),
+      'presence',
+      { userId: me.toString(), status: 'offline', lastSeenAt },
+    );
+    // Stored before anyone is told
+    expect(userModel.updateOne).toHaveBeenCalledWith(
+      { _id: me },
+      { $set: { lastSeenAt: new Date(lastSeenAt) } },
+    );
+    expect(order[0]).toBe('write lastSeenAt');
+    expect(order.slice(1).every((step) => step === 'emit')).toBe(true);
+  });
+
+  it('a failed lastSeenAt write still announces offline, without the time', async () => {
+    jest.useFakeTimers();
+    jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+    userModel.updateOne.mockRejectedValueOnce(new Error('mongo down'));
+    service.handleDisconnected(me.toString());
+    await jest.advanceTimersByTimeAsync(OFFLINE_GRACE_MS);
     expect(realtimeService.emitToUser).toHaveBeenCalledWith(
       friend.toString(),
       'presence',
       { userId: me.toString(), status: 'offline' },
     );
+  });
+
+  it('online carries no lastSeenAt and writes nothing', async () => {
+    online.set(me.toString(), 1);
+    await service.handleConnected(me.toString());
+    expect(realtimeService.emitToUser).toHaveBeenCalledWith(
+      friend.toString(),
+      'presence',
+      { userId: me.toString(), status: 'online' },
+    );
+    expect(userModel.updateOne).not.toHaveBeenCalled();
   });
 
   it('reconnecting within the grace window cancels offline (reload)', async () => {
@@ -156,6 +200,7 @@ describe('PresenceService', () => {
     service.handleDisconnected(me.toString());
     await jest.advanceTimersByTimeAsync(OFFLINE_GRACE_MS);
     expect(realtimeService.emitToUser).not.toHaveBeenCalled();
+    expect(userModel.updateOne).not.toHaveBeenCalled();
   });
 
   it('typing recipients: other members only; null for non-members / bad ids', async () => {

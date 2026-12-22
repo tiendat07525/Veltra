@@ -254,8 +254,9 @@ export class FriendService {
       .find({
         $or: [{ user: currentUserId }, { friend: currentUserId }],
       })
-      .populate('user', '_id username displayName avatarUrl')
-      .populate('friend', '_id username displayName avatarUrl')
+      // lastSeenAt: "Hoạt động X phút trước" in the contacts list (friends are presence audience)
+      .populate('user', '_id username displayName avatarUrl lastSeenAt')
+      .populate('friend', '_id username displayName avatarUrl lastSeenAt')
       .lean();
 
     // populate yields null for deleted users; skip those friendships instead of crashing

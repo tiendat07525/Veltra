@@ -21,6 +21,7 @@ interface ContactsViewProps {
   onVideoCall?: (user: UserBasicInfo) => void;
   // Online friends (usePresence)
   onlineIds?: Set<string>;
+  lastSeenById?: Record<string, string>;
 }
 
 export const ContactsView: React.FC<ContactsViewProps> = ({
@@ -28,6 +29,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   initialTab,
   onStartChat,
   onlineIds,
+  lastSeenById,
 }) => {
   const [activeTab, setActiveTab] = useState<ContactsTab>(initialTab ?? 'friends');
   const [removingFriendId, setRemovingFriendId] = useState<string | null>(null);
@@ -147,6 +149,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             error={friendsHook.error}
             onRetry={friendsHook.refetch}
             onlineIds={onlineIds}
+            lastSeenById={lastSeenById}
             onStartChat={handleStartChat}
             onRemoveFriend={handleRemoveFriend}
             rowErrors={rowErrors}

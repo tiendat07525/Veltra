@@ -5,6 +5,7 @@ import { ConversationService } from '../src/conversation/conversation.service';
 import { ConversationGroupService } from '../src/conversation/conversation-group.service';
 import { Conversation } from '../src/conversation/schemas/conversation.schema';
 import { Message } from '../src/messages/schemas/message.schema';
+import { formatLeanConversation } from '../src/conversation/conversation.format';
 import {
   groupLookupProviders,
   stubGroupChangeWrites,
@@ -43,10 +44,13 @@ describe('ConversationService participant user fields', () => {
   };
 
   const expectedSelects = [
-    { path: 'participants.userId', select: 'username displayName avatarUrl' },
+    {
+      path: 'participants.userId',
+      select: 'username displayName avatarUrl lastSeenAt',
+    },
     {
       path: 'lastMessage.senderId',
-      select: 'username displayName avatarUrl',
+      select: 'username displayName avatarUrl lastSeenAt',
     },
   ];
 
@@ -172,5 +176,48 @@ describe('ConversationService participant user fields', () => {
       'no_display_name',
       'added_user',
     ]);
+  });
+});
+
+describe('formatLeanConversation: lastSeenAt and pins', () => {
+  it('gives each participant lastSeenAt (null when unknown) and pins with string ids', () => {
+    const seen = new Date('2026-12-22T08:00:00.000Z');
+    const a = new Types.ObjectId();
+    const b = new Types.ObjectId();
+    const messageId = new Types.ObjectId();
+    const pinnedAt = new Date('2026-12-22T09:00:00.000Z');
+    const formatted = formatLeanConversation({
+      lastSeq: 3,
+      participants: [
+        { userId: { _id: a, username: 'a', lastSeenAt: seen }, lastReadSeq: 3 },
+        { userId: { _id: b, username: 'b' }, lastReadSeq: 1 },
+      ],
+      pins: [
+        {
+          messageId,
+          seq: 2,
+          senderId: b,
+          preview: 'xin chào',
+          pinnedBy: a,
+          pinnedAt,
+        },
+      ],
+    });
+    expect(
+      (formatted.participants as { lastSeenAt: unknown }[]).map(
+        (p) => p.lastSeenAt,
+      ),
+    ).toEqual([seen, null]);
+    expect(formatted.pins).toEqual([
+      {
+        messageId: messageId.toString(),
+        seq: 2,
+        senderId: b.toString(),
+        preview: 'xin chào',
+        pinnedBy: a.toString(),
+        pinnedAt,
+      },
+    ]);
+    expect(formatLeanConversation({ participants: [] }).pins).toEqual([]);
   });
 });

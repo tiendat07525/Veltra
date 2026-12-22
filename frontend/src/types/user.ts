@@ -33,4 +33,6 @@ export interface UserBasicInfo {
   username?: string;
   displayName?: string;
   avatarUrl?: string;
+  // When presence last went offline (ISO UTC); null / absent = unknown. Friends + co-members only.
+  lastSeenAt?: string | null;
 }

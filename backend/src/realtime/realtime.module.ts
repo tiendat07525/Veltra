@@ -12,15 +12,18 @@ import {
   Conversation,
   ConversationSchema,
 } from 'src/conversation/schemas/conversation.schema';
+import { User, UserSchema } from 'src/users/schemas/user.schema';
 
 @Module({
   imports: [
     forwardRef(() => AuthModule),
     UsersModule,
-    // Read-only: presence audience (friends + co-members) and typing membership checks
+    // Presence audience (friends + co-members) and typing membership checks (read-only);
+    // users.lastSeenAt is written when presence goes offline
     MongooseModule.forFeature([
       { name: Friend.name, schema: FriendSchema },
       { name: Conversation.name, schema: ConversationSchema },
+      { name: User.name, schema: UserSchema },
     ]),
   ],
   providers: [

@@ -6,6 +6,7 @@ import {
   Conversation,
   ConversationDocument,
 } from '../conversation/schemas/conversation.schema';
+import { User, UserDocument } from '../users/schemas/user.schema';
 import { RealtimeService } from './realtime.service';
 import { errorMessage } from '../common/error-message';
 
@@ -34,6 +35,8 @@ export class PresenceService implements OnModuleDestroy {
     private readonly friendModel: Model<FriendDocument>,
     @InjectModel(Conversation.name)
     private readonly conversationModel: Model<ConversationDocument>,
+    @InjectModel(User.name)
+    private readonly userModel: Model<UserDocument>,
     private readonly realtimeService: RealtimeService,
   ) {}
 
@@ -132,7 +135,21 @@ export class PresenceService implements OnModuleDestroy {
       if (!server) return;
       const sockets = await server.in(userRoom(userId)).fetchSockets();
       if (sockets.length === 0) {
-        await this.broadcast(userId, 'offline');
+        // Stored first, so a list read after the event already has it. A failed write still
+        // announces offline, without the time
+        let lastSeenAt: Date | undefined = new Date();
+        try {
+          await this.userModel.updateOne(
+            { _id: new Types.ObjectId(userId) },
+            { $set: { lastSeenAt } },
+          );
+        } catch (err: unknown) {
+          lastSeenAt = undefined;
+          this.logger.warn(
+            `[Presence] Không thể lưu lastSeenAt: ${errorMessage(err)}`,
+          );
+        }
+        await this.broadcast(userId, 'offline', lastSeenAt);
       }
     } catch (err: unknown) {
       this.logger.warn(
@@ -141,12 +158,17 @@ export class PresenceService implements OnModuleDestroy {
     }
   }
 
-  private async broadcast(userId: string, status: PresenceStatus) {
+  private async broadcast(
+    userId: string,
+    status: PresenceStatus,
+    lastSeenAt?: Date,
+  ) {
     const audience = await this.audienceOf(userId);
     for (const memberId of audience) {
       this.realtimeService.emitToUser(memberId, 'presence', {
         userId,
         status,
+        ...(lastSeenAt ? { lastSeenAt: lastSeenAt.toISOString() } : {}),
       });
     }
   }

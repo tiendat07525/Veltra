@@ -54,7 +54,12 @@ export class MessageService {
     private readonly attachmentService: AttachmentService,
   ) {}
 
-  async sendDirectMessage(dto: CreateMessageDto, userId: string) {
+  // REST sends always carry clientMsgId (CreateMessageDto); without one (internal callers, unit
+  // tests) the send is simply not idempotent
+  async sendDirectMessage(
+    dto: Omit<CreateMessageDto, 'clientMsgId'> & { clientMsgId?: string },
+    userId: string,
+  ) {
     try {
       const { clientMsgId } = dto;
       const content = dto.content?.trim() || undefined;
@@ -172,7 +177,7 @@ export class MessageService {
   // The conversation to send into: the given one (sender must be a member),
   // or the direct conversation with receiverId (created if missing)
   private async resolveConversation(
-    dto: CreateMessageDto,
+    dto: Pick<CreateMessageDto, 'conversationId' | 'receiverId'>,
     senderId: Types.ObjectId,
   ) {
     const { conversationId, receiverId } = dto;
@@ -453,6 +458,8 @@ export class MessageService {
     );
     // Files are deleted only after the revoke is stored
     this.attachmentService.destroy(removedFiles);
+    // A revoked message is no longer pinned (conversation:updated to the members if it was)
+    await this.conversationService.dropPin(conversation._id, message._id);
 
     if (
       conversation.lastMessage &&
