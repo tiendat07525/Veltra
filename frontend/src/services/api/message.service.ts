@@ -20,6 +20,13 @@ export const messageService = {
     return res.data;
   },
 
+  // Gap fill: the messages right after afterSeq, oldest first; hasMore = newer ones exist
+  async getMessagesAfter(conversationId: string, afterSeq: number, limit = 100): Promise<MessagesResponse> {
+    const params = { limit: String(limit), afterSeq: String(afterSeq) };
+    const res = await api.get(`/conversation/${conversationId}/messages`, { params });
+    return res.data;
+  },
+
   async sendMessage(params: {
     conversationId?: string;
     receiverId?: string;

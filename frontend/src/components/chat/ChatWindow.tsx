@@ -8,6 +8,7 @@ import { ImageViewerModal } from './ImageViewerModal';
 import { ChatHeader } from './ChatHeader';
 import { MessageList } from './MessageList';
 import { ChatInput } from './ChatInput';
+import { OfflineNotice } from './OfflineNotice';
 import { InlineError } from '@/components/ui/InlineError';
 import type { CallMedia } from '@/types/call';
 
@@ -25,6 +26,7 @@ interface ChatWindowProps {
   // New text of my message; rejects with an Error shown above the composer
   onEditMessage?: (id: string, content: string) => Promise<void>;
   onRetryMessage?: (clientMsgId: string) => void;
+  onDiscardMessage?: (clientMsgId: string) => void;
   onBackMobile: () => void;
   currentUserId: string;
   messagesError: string | null;
@@ -64,6 +66,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onSendMessage,
   onEditMessage,
   onRetryMessage,
+  onDiscardMessage,
   onBackMobile,
   currentUserId,
   messagesError,
@@ -159,6 +162,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onRevokeMessage={onRevokeMessage}
         onReactMessage={onReactMessage}
         onRetryMessage={onRetryMessage}
+        onDiscardMessage={onDiscardMessage}
         onOpenImage={(url, name) => setViewer({ url, name })}
         onCallAgain={callBusy ? undefined : onStartCall}
         onReplyMessage={(message) => setCompose({ conversationId: conversation._id, mode: 'reply', message })}
@@ -168,6 +172,8 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
             : undefined
         }
       />
+
+      <OfflineNotice />
 
       <ChatInput
         conversation={conversation}

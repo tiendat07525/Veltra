@@ -25,6 +25,8 @@ interface MessageBubbleProps {
   // Set (emoji) / remove (null) my reaction; rejects with an Error shown under the bubble
   onReactMessage?: (id: string, emoji: ReactionEmoji | null) => Promise<void>;
   onRetryMessage?: (clientMsgId: string) => void;
+  // "Xóa" on a failed message: it is given up
+  onDiscardMessage?: (clientMsgId: string) => void;
   onOpenImage: (url: string, name: string) => void;
   // Call records in a direct conversation: "Gọi lại"
   onCallAgain?: (media: CallMedia) => void;
@@ -63,6 +65,7 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
   onRevokeMessage,
   onReactMessage,
   onRetryMessage,
+  onDiscardMessage,
   onOpenImage,
   onCallAgain,
   onReply,
@@ -273,6 +276,19 @@ export const MessageBubble: React.FC<MessageBubbleProps> = ({
           >
             Gửi lại
           </button>
+          {onDiscardMessage && (
+            <>
+              ·
+              <button
+                type="button"
+                onClick={() => msg.clientMsgId && onDiscardMessage(msg.clientMsgId)}
+                className="font-semibold underline hover:text-white"
+                aria-label="Xóa tin nhắn chưa gửi"
+              >
+                Xóa
+              </button>
+            </>
+          )}
         </p>
       ) : (
         <p

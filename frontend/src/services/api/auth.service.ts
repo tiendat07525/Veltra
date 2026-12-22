@@ -3,6 +3,7 @@ import { isSessionRejected } from '@/lib/token-refresh';
 import { CurrentUserProfile } from '@/types/user';
 import { CurrentSession } from '@/types/settings';
 import { BackupCodes, LoginResult, TwoFactorSetup, TwoFactorStatus } from '@/types/auth';
+import { outboxStore } from '@/lib/outbox-store';
 
 export const authService = {
  
@@ -41,6 +42,8 @@ export const authService = {
       // Ignore errors on logout
     } finally {
       setToken(null);
+      // Unsent messages stay on this device only until sign-out
+      await outboxStore.clear();
       if (typeof window !== 'undefined') {
         window.location.replace('/auth/login');
       }

@@ -255,6 +255,7 @@ export class ConversationService {
     userId: string,
     limit = 50,
     beforeSeq?: number,
+    afterSeq?: number,
   ) {
     if (!Types.ObjectId.isValid(conversationId)) {
       throw new BadRequestException('Conversation ID không hợp lệ');
@@ -262,6 +263,18 @@ export class ConversationService {
 
     if (!Types.ObjectId.isValid(userId)) {
       throw new BadRequestException('User ID không hợp lệ');
+    }
+
+    if (beforeSeq !== undefined && afterSeq !== undefined) {
+      throw new BadRequestException(
+        'Không thể dùng beforeSeq và afterSeq cùng lúc',
+      );
+    }
+    if (
+      afterSeq !== undefined &&
+      (!Number.isInteger(afterSeq) || afterSeq < 0)
+    ) {
+      throw new BadRequestException('afterSeq không hợp lệ');
     }
 
     const conversation = await this.conversationModel.findOne({
@@ -277,7 +290,10 @@ export class ConversationService {
 
     const safeLimit = Math.min(Math.max(Number(limit) || 50, 1), 100);
 
-    const query: { conversationId: Types.ObjectId; seq?: { $lt: number } } = {
+    const query: {
+      conversationId: Types.ObjectId;
+      seq?: { $lt: number } | { $gt: number };
+    } = {
       conversationId: new Types.ObjectId(conversationId),
     };
 
@@ -287,11 +303,16 @@ export class ConversationService {
       }
       query.seq = { $lt: beforeSeq };
     }
+    if (afterSeq !== undefined) {
+      query.seq = { $gt: afterSeq };
+    }
 
-    // Newest first so limit takes the latest page; seq is the only order key
+    // Older pages: newest first so limit takes the latest page. Gap fill
+    // (afterSeq): oldest first so limit takes the messages right after it.
+    // seq is the only order key.
     const rawMessages = await this.messageModel
       .find(query)
-      .sort({ seq: -1 })
+      .sort({ seq: afterSeq === undefined ? -1 : 1 })
       .limit(safeLimit + 1)
       .lean();
 
@@ -310,13 +331,16 @@ export class ConversationService {
       replyTo: msg.replyTo ? toReplyPayload(msg.replyTo) : undefined,
     }));
 
-    // The extra row only signals that older messages exist; the client pages
-    // on with beforeSeq = seq of the oldest returned message
+    // The extra row only signals that more messages exist: older ones (the
+    // client pages on with beforeSeq = the oldest seq returned) or, with
+    // afterSeq, newer ones (afterSeq = the newest seq returned)
     const hasMore = messages.length > safeLimit;
     if (hasMore) {
       messages.pop();
     }
-    messages.reverse();
+    if (afterSeq === undefined) {
+      messages.reverse();
+    }
 
     return { messages, hasMore };
   }
