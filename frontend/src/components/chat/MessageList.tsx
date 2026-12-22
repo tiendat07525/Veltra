@@ -1,7 +1,7 @@
 'use client';
 
 import type { CallMedia } from '@/types/call';
-import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { AlertCircle, Loader2, MessageSquare, RefreshCw } from 'lucide-react';
 import { Conversation } from '@/types/conversation';
 import { Message, ReactionEmoji } from '@/types/message';
@@ -26,7 +26,14 @@ interface MessageListProps {
   onOpenImage: (url: string, name: string) => void;
   // Direct conversations: "Gọi lại" on call records
   onCallAgain?: (media: CallMedia) => void;
+  onReplyMessage?: (msg: Message) => void;
+  onEditMessage?: (msg: Message) => void;
 }
+
+// A quoted message older than what is held: at most this many older pages are read to find it
+const JUMP_MAX_PAGES = 20;
+const HIGHLIGHT_MS = 1600;
+const NOTICE_MS = 3000;
 
 /**
  * Scrollable history: loading / error / empty states, older pages when scrolled to the top
@@ -48,6 +55,8 @@ export const MessageList: React.FC<MessageListProps> = ({
   onRetryMessage,
   onOpenImage,
   onCallAgain,
+  onReplyMessage,
+  onEditMessage,
 }) => {
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -91,6 +100,67 @@ export const MessageList: React.FC<MessageListProps> = ({
     lastKeyRef.current = lastKey;
   }, [messages, loadingMore]);
 
+  // Clicked quote: scroll to the original, reading older pages until it is held (or give up with a notice)
+  const jumpRef = useRef<{ messageId: string; seq?: number; pages: number } | null>(null);
+  const [highlight, setHighlight] = useState<{ conversationId: string; messageId: string } | null>(null);
+  const [notice, setNotice] = useState<{ conversationId: string; text: string } | null>(null);
+  const highlightedId = highlight?.conversationId === conversation._id ? highlight.messageId : null;
+  const noticeText = notice?.conversationId === conversation._id ? notice.text : null;
+
+  const continueJump = useCallback(() => {
+    const target = jumpRef.current;
+    const el = scrollRef.current;
+    if (!target || !el) return;
+    const found = Array.from(el.querySelectorAll<HTMLElement>('[data-message-id]')).find(
+      (node) => node.dataset.messageId === target.messageId
+    );
+    if (found) {
+      jumpRef.current = null;
+      found.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      setHighlight({ conversationId: conversation._id, messageId: target.messageId });
+      return;
+    }
+    const oldest = messages.find((m) => m.seq !== undefined)?.seq;
+    const older = target.seq === undefined || oldest === undefined || target.seq < oldest;
+    if (older && hasMoreMessages && target.pages < JUMP_MAX_PAGES) {
+      if (loadingMore || loadingMessages) return;
+      target.pages++;
+      requestOlder();
+      return;
+    }
+    jumpRef.current = null;
+    setNotice({ conversationId: conversation._id, text: 'Không tìm thấy tin nhắn gốc' });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [messages, hasMoreMessages, loadingMore, loadingMessages, conversation._id]);
+
+  const jumpTo = (messageId: string, seq?: number) => {
+    jumpRef.current = { messageId, seq, pages: 0 };
+    setNotice(null);
+    continueJump();
+  };
+
+  // Another page arrived (or the request ended): look again
+  useEffect(() => {
+    if (jumpRef.current) continueJump();
+  }, [continueJump]);
+
+  // Switching conversation drops a jump still looking
+  useEffect(() => {
+    jumpRef.current = null;
+  }, [conversation._id]);
+
+  useEffect(() => {
+    if (!highlight) return;
+    const timer = setTimeout(() => setHighlight(null), HIGHLIGHT_MS);
+    return () => clearTimeout(timer);
+  }, [highlight]);
+
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => clearTimeout(timer);
+  }, [notice]);
+
   // "Đã gửi" / "Đã xem" (direct) or reader avatars (group) under the messages
   const receipts = useMemo(
     () => computeReceipts(messages, conversation, currentUserId),
@@ -126,7 +196,15 @@ export const MessageList: React.FC<MessageListProps> = ({
   });
 
   return (
-    <div ref={scrollRef} onScroll={handleScroll} className="flex-1 overflow-y-auto px-4 py-3">
+    <div ref={scrollRef} onScroll={handleScroll} className="relative flex-1 overflow-y-auto px-4 py-3">
+      {noticeText && (
+        <p
+          role="status"
+          className="sticky top-0 z-10 mx-auto mb-2 w-fit px-3 py-1.5 rounded-full bg-surface-2 border border-line text-[11px] text-fg-muted shadow-xs"
+        >
+          {noticeText}
+        </p>
+      )}
       {loadingMessages ? (
         <div className="flex items-center justify-center h-full">
           <Loader2 className="w-6 h-6 animate-spin text-primary" aria-hidden="true" />
@@ -180,6 +258,10 @@ export const MessageList: React.FC<MessageListProps> = ({
                     onRetryMessage={onRetryMessage}
                     onOpenImage={onOpenImage}
                     onCallAgain={conversation.type === 'direct' ? onCallAgain : undefined}
+                    onReply={onReplyMessage}
+                    onEdit={onEditMessage}
+                    onJumpToMessage={jumpTo}
+                    highlighted={highlightedId === msg._id}
                   />
                   {receipts.direct?.messageId === msg._id && <DirectReceipt seen={receipts.direct.seen} />}
                   {receipts.readers[msg._id] && <GroupReaders readers={receipts.readers[msg._id]} />}

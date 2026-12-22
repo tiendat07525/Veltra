@@ -84,4 +84,9 @@ export class CreateMessageDto {
   @IsOptional()
   @IsUUID('7')
   clientMsgId?: string;
+
+  // The message this one replies to (same conversation, not a system message, not revoked)
+  @IsOptional()
+  @IsMongoId()
+  replyToMessageId?: string;
 }

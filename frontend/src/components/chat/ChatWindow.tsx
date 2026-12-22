@@ -20,8 +20,10 @@ interface ChatWindowProps {
   hasMoreMessages?: boolean;
   loadingMore?: boolean;
   onLoadMore?: () => void;
-  // files: already checked with classifyFile
-  onSendMessage: (content: string, files: File[]) => void;
+  // files: already checked with classifyFile; replyTo: the message "Trả lời" was picked on
+  onSendMessage: (content: string, files: File[], replyTo?: Message) => void;
+  // New text of my message; rejects with an Error shown above the composer
+  onEditMessage?: (id: string, content: string) => Promise<void>;
   onRetryMessage?: (clientMsgId: string) => void;
   onBackMobile: () => void;
   currentUserId: string;
@@ -60,6 +62,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   loadingMore = false,
   onLoadMore,
   onSendMessage,
+  onEditMessage,
   onRetryMessage,
   onBackMobile,
   currentUserId,
@@ -81,6 +84,20 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   callBusy = false,
 }) => {
   const [viewer, setViewer] = useState<{ url: string; name: string } | null>(null);
+  // "Trả lời" / "Sửa" picked on a message of this conversation (switching conversation drops it)
+  const [compose, setCompose] = useState<{ conversationId: string; mode: 'reply' | 'edit'; message: Message } | null>(
+    null
+  );
+  const active = compose && conversation && compose.conversationId === conversation._id ? compose : null;
+  // Dropped once the message is revoked (no reply to it, no edit of it)
+  const live = active ? messages.find((m) => m._id === active.message._id) : undefined;
+  const composing = active && live && !live.isRevoked ? { ...active, message: live } : null;
+
+  const nameOf = (userId: string) => {
+    if (String(userId) === String(currentUserId)) return 'Bạn';
+    const p = conversation?.participants.find((x) => String(x._id) === String(userId));
+    return p?.displayName || p?.username || 'Người dùng';
+  };
 
   // Empty state
   if (!conversation) {
@@ -144,6 +161,12 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onRetryMessage={onRetryMessage}
         onOpenImage={(url, name) => setViewer({ url, name })}
         onCallAgain={callBusy ? undefined : onStartCall}
+        onReplyMessage={(message) => setCompose({ conversationId: conversation._id, mode: 'reply', message })}
+        onEditMessage={
+          onEditMessage
+            ? (message) => setCompose({ conversationId: conversation._id, mode: 'edit', message })
+            : undefined
+        }
       />
 
       <ChatInput
@@ -154,6 +177,11 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
         onTyping={onTyping}
         onStopTyping={onStopTyping}
         enterToSend={enterToSend}
+        replyTo={composing?.mode === 'reply' ? composing.message : null}
+        editing={composing?.mode === 'edit' ? composing.message : null}
+        onCancelCompose={() => setCompose(null)}
+        onSaveEdit={onEditMessage}
+        nameOf={nameOf}
       />
 
       <ImageViewerModal

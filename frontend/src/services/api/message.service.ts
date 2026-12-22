@@ -1,5 +1,12 @@
 import api from './api';
-import { AttachmentKind, Message, MessagesResponse, ReactionEmoji, ReactionUpdate } from '@/types/message';
+import {
+  AttachmentKind,
+  Message,
+  MessageEdit,
+  MessagesResponse,
+  ReactionEmoji,
+  ReactionUpdate,
+} from '@/types/message';
 
 // `api` has no default timeout; without one a hung send would never be retried
 const SEND_TIMEOUT_MS = 15_000;
@@ -20,9 +27,17 @@ export const messageService = {
     content?: string;
     clientMsgId: string;
     attachments?: { publicId: string; kind: AttachmentKind; name: string }[];
+    // The message this one replies to
+    replyToMessageId?: string;
   }): Promise<{ success: boolean; message: string; data?: Message }> {
     const res = await api.post('/message/direct', params, { timeout: SEND_TIMEOUT_MS });
     return res.data;
+  },
+
+  // New text of my message ('' removes the caption of a message with files)
+  async editMessage(messageId: string, content: string): Promise<MessageEdit> {
+    const res = await api.patch(`/message/${messageId}`, { content });
+    return res.data.data;
   },
 
   async revokeMessage(messageId: string): Promise<{ success: boolean; message: string; data?: { messageId: string; conversationId: string } }> {

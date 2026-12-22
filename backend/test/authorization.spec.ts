@@ -53,6 +53,7 @@ describe('Authorization & IDOR/BOLA Protection Suite (P1.3)', () => {
     create: jest.fn(),
     deleteMany: jest.fn(),
     updateOne: jest.fn().mockResolvedValue({}),
+    updateMany: jest.fn().mockResolvedValue({}),
   };
 
   const mockRealtimeGateway = {

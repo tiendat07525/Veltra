@@ -222,3 +222,33 @@ describe('useConversations: read receipts', () => {
     expect(readOf(result.current.allConversations[0], 'an')).toBe(9);
   });
 });
+
+describe('useConversations: message:edited', () => {
+  const withLast = (id: string, messageId: string): Conversation => ({
+    ...conv(id),
+    lastMessage: { _id: messageId, content: 'cũ', senderId: 'bi', createdAt: '2026-12-21T00:00:00.000Z', seq: 1 },
+    lastMessageAt: '2026-12-21T00:00:00.000Z',
+  });
+  const edited = (conversationId: string, messageId: string) => ({
+    messageId,
+    conversationId,
+    seq: 1,
+    content: '',
+    preview: '[Ảnh]',
+    editedAt: '2026-12-21T00:01:00.000Z',
+  });
+
+  it('the newest message edited: new preview, same place and time', async () => {
+    const { result } = await renderLoaded([withLast('a', 'm1'), withLast('b', 'm2')]);
+    await emit('message:edited', edited('b', 'm2'));
+    expect(ids(result.current.allConversations)).toEqual(['a', 'b']);
+    expect(result.current.allConversations[1].lastMessage?.content).toBe('[Ảnh]');
+    expect(result.current.allConversations[1].lastMessageAt).toBe('2026-12-21T00:00:00.000Z');
+  });
+
+  it('an older message edited: the preview stays', async () => {
+    const { result } = await renderLoaded([withLast('a', 'm1')]);
+    await emit('message:edited', edited('a', 'm0'));
+    expect(result.current.allConversations[0].lastMessage?.content).toBe('cũ');
+  });
+});

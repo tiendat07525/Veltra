@@ -134,6 +134,13 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           loadingMore={chat.messagesHook.loadingMore}
           onLoadMore={chat.messagesHook.loadMore}
           onSendMessage={chat.messagesHook.sendMessage}
+          onEditMessage={(id, content) =>
+            chat.messagesHook.editMessage(id, content).catch((err: unknown) => {
+              // Shown above the composer
+              const apiErr = err as { response?: { data?: { message?: string } } };
+              throw new Error(apiErr?.response?.data?.message || 'Không thể sửa tin nhắn');
+            })
+          }
           onRetryMessage={chat.messagesHook.retryMessage}
           onBackMobile={() => setMobileViewChat(false)}
           currentUserId={chat.currentUser?._id || ''}

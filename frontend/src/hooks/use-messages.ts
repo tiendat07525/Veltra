@@ -1,5 +1,5 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
-import { Message, ReactionEmoji, ReactionUpdate } from '@/types/message';
+import { Message, MessageEdit, ReactionEmoji, ReactionUpdate } from '@/types/message';
 import { messageService } from '@/services/api/message.service';
 import { conversationService } from '@/services/api/conversation.service';
 import { socketService } from '@/services/socket/socket.service';
@@ -15,6 +15,7 @@ import {
   withOutbox,
 } from '@/lib/message-list';
 import { applyReactions, KnownReactions, rememberReactions } from '@/lib/reactions';
+import { applyEdits, KnownEdits, quoteOf, rememberEdit } from '@/lib/message-edit';
 import { useOutbox } from './use-outbox';
 
 // Stored messages of one conversation. Replaced as a whole when another conversation is opened.
@@ -30,10 +31,14 @@ interface History {
   revoked: ReadonlyMap<string, string>;
   // Newest reactions per message id (events / own changes); a later response only wins if it is newer
   reactions: KnownReactions;
+  // Newest edit per message id (events / own changes); a later response only wins if it is newer
+  edited: KnownEdits;
 }
 
-// What every response or event that brings messages must go through before it is shown
-const withKnown = (list: Message[], h: History) => applyReactions(applyRevokes(list, h.revoked), h.reactions);
+// What every response or event that brings messages must go through before it is shown.
+// Revokes after edits: a revoked message never shows an edited text.
+const withKnown = (list: Message[], h: History) =>
+  applyReactions(applyRevokes(applyEdits(list, h.edited), h.revoked), h.reactions);
 
 const NO_MESSAGES: Message[] = [];
 const PAGE_SIZE = 50;
@@ -93,6 +98,16 @@ export function useMessages(
       updateHistory(String(update.conversationId), (h) => {
         const reactions = rememberReactions(h.reactions, update);
         return reactions === h.reactions ? {} : { reactions, messages: withKnown(h.messages, { ...h, reactions }) };
+      }),
+    [updateHistory]
+  );
+
+  // Event or own PATCH response: kept only if newer than what is held (both arrive for own edits)
+  const applyEdit = useCallback(
+    (edit: MessageEdit) =>
+      updateHistory(String(edit.conversationId), (h) => {
+        const edited = rememberEdit(h.edited, edit);
+        return edited === h.edited ? {} : { edited, messages: withKnown(h.messages, { ...h, edited }) };
       }),
     [updateHistory]
   );
@@ -229,6 +244,7 @@ export function useMessages(
       loadingMore: false,
       revoked: held?.revoked ?? new Map(),
       reactions: held?.reactions ?? new Map(),
+      edited: held?.edited ?? new Map(),
     });
     try {
       const data = await messageService.getMessages(conversationId);
@@ -294,6 +310,11 @@ export function useMessages(
 
     const handleReaction = (payload: ReactionUpdate) => applyReactionUpdate(payload);
 
+    const handleEdited = (payload: MessageEdit) => {
+      if (!payload?.messageId || !payload.conversationId) return;
+      applyEdit(payload);
+    };
+
     const handleRemoved = (payload: { conversationId: string }) => dropConversation(String(payload.conversationId));
 
     const handleConnect = () => {
@@ -305,15 +326,17 @@ export function useMessages(
     socketService.on('message:new', handleNewMessage);
     socketService.on('message:revoked', handleRevoked);
     socketService.on('message:reaction', handleReaction);
+    socketService.on('message:edited', handleEdited);
     socketService.on('conversation:removed', handleRemoved);
     return () => {
       socketService.off('connect', handleConnect);
       socketService.off('message:new', handleNewMessage);
       socketService.off('message:revoked', handleRevoked);
       socketService.off('message:reaction', handleReaction);
+      socketService.off('message:edited', handleEdited);
       socketService.off('conversation:removed', handleRemoved);
     };
-  }, [addStored, updateHistory, settle, dropConversation, markSeen, fetchMessages, resync, applyReactionUpdate]);
+  }, [addStored, updateHistory, settle, dropConversation, markSeen, fetchMessages, resync, applyReactionUpdate, applyEdit]);
 
   const loadMore = useCallback(async () => {
     const held = historyRef.current;
@@ -340,10 +363,11 @@ export function useMessages(
     }
   }, [conversationId, updateHistory, settle]);
 
+  // replyTo: the stored message this one replies to (its quote is shown until the server's arrives)
   const sendMessage = useCallback(
-    (content: string, files: File[] = []) => {
+    (content: string, files: File[] = [], replyTo?: Message) => {
       if (!conversationId || !currentUserId) return;
-      send(conversationId, currentUserId, content, files);
+      send(conversationId, currentUserId, content, files, replyTo ? quoteOf(replyTo) : undefined);
     },
     [conversationId, currentUserId, send]
   );
@@ -364,6 +388,19 @@ export function useMessages(
       });
     },
     [updateHistory]
+  );
+
+  // New text of my message. Not optimistic: shown once the server answers. Rejects with the request error.
+  const editMessage = useCallback(
+    async (messageId: string, content: string) => {
+      try {
+        applyEdit(await messageService.editMessage(messageId, content));
+      } catch (err: unknown) {
+        console.error('Lỗi khi sửa tin nhắn:', err);
+        throw err;
+      }
+    },
+    [applyEdit]
   );
 
   // Set (emoji) or remove (null) my reaction. Not optimistic: shown once the server answers.
@@ -408,6 +445,7 @@ export function useMessages(
     loadMore,
     refetch: fetchMessages,
     revokeMessage,
+    editMessage,
     reactToMessage,
   };
 }

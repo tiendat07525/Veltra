@@ -10,10 +10,11 @@ import {
   Message,
   MessageDocument,
   ReactionEmoji,
+  ReplyRef,
   toMessagePayload,
   toReactionsPayload,
 } from './schemas/message.schema';
-import { Connection, Model, Types } from 'mongoose';
+import { ClientSession, Connection, Model, Types } from 'mongoose';
 import { CreateMessageDto } from './dto/create-message.dto';
 import {
   Conversation,
@@ -25,6 +26,7 @@ import { ConversationService } from 'src/conversation/conversation.service';
 import { isDuplicateKeyError } from '../common/mongo-errors';
 import { AttachmentService } from './attachment.service';
 import { attachmentPreview } from './attachment.rules';
+import { EDIT_WINDOW_MS, REVOKED_TEXT, replyPreview } from './message.rules';
 
 // What one send stores (content already trimmed, files already checked)
 interface NewMessage {
@@ -34,6 +36,8 @@ interface NewMessage {
   clientMsgId?: string;
   // A finished call (recordCall)
   call?: CallRecord;
+  // The message this one replies to (checked inside the transaction)
+  replyToMessageId?: Types.ObjectId;
 }
 
 @Injectable()
@@ -64,6 +68,12 @@ export class MessageService {
       }
       if (!Types.ObjectId.isValid(userId)) {
         throw new BadRequestException('User ID không hợp lệ');
+      }
+      if (
+        dto.replyToMessageId !== undefined &&
+        !Types.ObjectId.isValid(dto.replyToMessageId)
+      ) {
+        throw new BadRequestException('Tin nhắn được trả lời không hợp lệ');
       }
       const senderId = new Types.ObjectId(userId);
 
@@ -99,7 +109,11 @@ export class MessageService {
           content,
           attachments,
           clientMsgId,
+          ...(dto.replyToMessageId
+            ? { replyToMessageId: new Types.ObjectId(dto.replyToMessageId) }
+            : {}),
         });
+        await this.syncRevokedQuote(stored.message);
       } catch (createErr: unknown) {
         // Two copies of the same send passed the lookup together; the unique index let one in
         if (clientMsgId && isDuplicateKeyError(createErr)) {
@@ -216,6 +230,10 @@ export class MessageService {
     const { senderId, content, attachments, clientMsgId, call } = input;
 
     return this.connection.transaction(async (session) => {
+      const replyTo = input.replyToMessageId
+        ? await this.quoteOf(conversationId, input.replyToMessageId, session)
+        : undefined;
+
       const counter = await this.conversationModel.findOneAndUpdate(
         // Membership is part of the write: the sender may have been removed since
         // resolveConversation (checking files takes seconds)
@@ -243,6 +261,7 @@ export class MessageService {
             seq,
             ...(clientMsgId ? { clientMsgId } : {}),
             ...(call ? { type: 'call', call } : {}),
+            ...(replyTo ? { replyTo } : {}),
           },
         ],
         { session },
@@ -275,6 +294,55 @@ export class MessageService {
       }
       return { message: created, conversation: updated };
     });
+  }
+
+  // The quote of a message of this conversation that can be replied to (400 otherwise)
+  private async quoteOf(
+    conversationId: Types.ObjectId,
+    messageId: Types.ObjectId,
+    session: ClientSession,
+  ): Promise<ReplyRef> {
+    const original = await this.messageModel
+      .findOne({ _id: messageId, conversationId })
+      .select('seq senderId content type isRevoked attachments')
+      .session(session)
+      .lean();
+    if (!original) {
+      throw new BadRequestException('Tin nhắn được trả lời không tồn tại');
+    }
+    if (original.type === 'system') {
+      throw new BadRequestException('Không thể trả lời tin hệ thống');
+    }
+    if (original.isRevoked) {
+      throw new BadRequestException('Tin nhắn này đã bị thu hồi');
+    }
+    return {
+      messageId: original._id,
+      ...(original.seq !== undefined ? { seq: original.seq } : {}),
+      senderId: original.senderId,
+      preview: replyPreview(original),
+    };
+  }
+
+  /**
+   * The original was revoked after the quote was read but before the reply was committed: that
+   * revoke's update of the quotes did not see this reply, so it is done here (before the emit).
+   * Either this check sees the revoke, or the revoke's update runs after the commit and covers it.
+   */
+  private async syncRevokedQuote(message: MessageDocument) {
+    const quote = message.replyTo;
+    if (!quote || quote.revoked) return;
+    const revoked = await this.messageModel.exists({
+      _id: quote.messageId,
+      isRevoked: true,
+    });
+    if (!revoked) return;
+    await this.messageModel.updateOne(
+      { _id: message._id },
+      { $set: { 'replyTo.preview': REVOKED_TEXT, 'replyTo.revoked': true } },
+    );
+    quote.preview = REVOKED_TEXT;
+    quote.revoked = true;
   }
 
   // message:new to every member of the stored conversation
@@ -364,7 +432,7 @@ export class MessageService {
       resourceType: a.resourceType,
     }));
     message.isRevoked = true;
-    message.content = 'Tin nhắn đã thu hồi';
+    message.content = REVOKED_TEXT;
     message.attachments = undefined;
     await message.save();
     // Reactions go with the revoke. Separate atomic unset: a reaction stored between the
@@ -374,6 +442,15 @@ export class MessageService {
       { _id: message._id },
       { $unset: { reactions: 1 } },
     );
+    // Quotes of it in replies stop showing its text (a reply being sent right now is
+    // covered by syncRevokedQuote)
+    await this.messageModel.updateMany(
+      {
+        conversationId: message.conversationId,
+        'replyTo.messageId': message._id,
+      },
+      { $set: { 'replyTo.preview': REVOKED_TEXT, 'replyTo.revoked': true } },
+    );
     // Files are deleted only after the revoke is stored
     this.attachmentService.destroy(removedFiles);
 
@@ -382,7 +459,7 @@ export class MessageService {
       conversation.lastMessage._id?.toString() === messageId
     ) {
       await this.conversationModel.findByIdAndUpdate(conversation._id, {
-        $set: { 'lastMessage.content': 'Tin nhắn đã thu hồi' },
+        $set: { 'lastMessage.content': REVOKED_TEXT },
       });
     }
 
@@ -400,6 +477,150 @@ export class MessageService {
     });
 
     return { success: true, message: 'Thu hồi thành công', data: payload };
+  }
+
+  /**
+   * Change the text of the caller's own message, within EDIT_WINDOW_MS of sending it (not system /
+   * call / revoked messages; files stay as they are, '' removes the caption of a message with files).
+   * Members only (others get the same 404 as a missing message). One conditional update, so a
+   * revoke or the end of the window between the checks and the write still wins. seq and the
+   * conversation order do not change; if it is the newest message, the list preview does.
+   * Emits `message:edited` to every member after the write; nothing when the text is the same.
+   */
+  async editMessage(messageId: string, userId: string, rawContent: string) {
+    if (!Types.ObjectId.isValid(messageId)) {
+      throw new BadRequestException('Message ID không hợp lệ');
+    }
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('User ID không hợp lệ');
+    }
+    const messageObjectId = new Types.ObjectId(messageId);
+    const me = new Types.ObjectId(userId);
+    const fields =
+      'conversationId senderId type isRevoked content attachments seq createdAt editedAt';
+
+    const message = await this.messageModel
+      .findById(messageObjectId)
+      .select(fields)
+      .lean();
+    if (!message) {
+      throw new NotFoundException('Tin nhắn không tồn tại');
+    }
+    const conversation = await this.conversationModel
+      .findOne({ _id: message.conversationId, 'participants.userId': me })
+      .select('participants')
+      .lean();
+    if (!conversation) {
+      throw new NotFoundException('Tin nhắn không tồn tại');
+    }
+
+    const now = new Date();
+    this.assertEditable(message, userId, now);
+    const content = rawContent.trim();
+    if (!content && !message.attachments?.length) {
+      throw new BadRequestException('Tin nhắn không được để trống');
+    }
+    if (content === (message.content ?? '')) {
+      return this.toEditResponse(message);
+    }
+
+    const updated = await this.messageModel
+      .findOneAndUpdate(
+        {
+          _id: messageObjectId,
+          senderId: me,
+          isRevoked: { $ne: true },
+          type: { $nin: ['system', 'call'] },
+          createdAt: { $gte: new Date(now.getTime() - EDIT_WINDOW_MS) },
+        },
+        content
+          ? { $set: { content, editedAt: now } }
+          : { $set: { editedAt: now }, $unset: { content: 1 } },
+        { returnDocument: 'after' },
+      )
+      .select(fields)
+      .lean();
+    if (!updated) {
+      // Revoked (or the window ended) since the read above
+      const current = await this.messageModel
+        .findById(messageObjectId)
+        .select(fields)
+        .lean();
+      if (current) this.assertEditable(current, userId, new Date());
+      throw new NotFoundException('Tin nhắn không tồn tại');
+    }
+
+    const response = this.toEditResponse(updated);
+    // Only if it is still the newest message (a send in between keeps its own preview)
+    await this.conversationModel.updateOne(
+      { _id: updated.conversationId, 'lastMessage._id': updated._id },
+      { $set: { 'lastMessage.content': response.data.preview } },
+    );
+
+    conversation.participants?.forEach((p) => {
+      const memberId = p.userId?.toString();
+      if (memberId) {
+        this.realtimeService.emitToUser(
+          memberId,
+          'message:edited',
+          response.data,
+        );
+      }
+    });
+    return response;
+  }
+
+  private assertEditable(
+    message: Pick<Message, 'senderId' | 'type' | 'isRevoked' | 'createdAt'>,
+    userId: string,
+    now: Date,
+  ) {
+    if (message.senderId.toString() !== userId) {
+      throw new BadRequestException('Bạn không có quyền sửa tin nhắn này');
+    }
+    if (message.type === 'system') {
+      throw new BadRequestException('Không thể sửa tin hệ thống');
+    }
+    if (message.type === 'call') {
+      throw new BadRequestException('Không thể sửa tin cuộc gọi');
+    }
+    if (message.isRevoked) {
+      throw new BadRequestException('Tin nhắn này đã bị thu hồi');
+    }
+    if (
+      now.getTime() - new Date(message.createdAt).getTime() >
+      EDIT_WINDOW_MS
+    ) {
+      throw new BadRequestException(
+        'Chỉ sửa được tin nhắn trong 15 phút sau khi gửi',
+      );
+    }
+  }
+
+  // Response of PATCH /message/:id and payload of `message:edited`
+  private toEditResponse(
+    message: Pick<
+      Message,
+      'conversationId' | 'content' | 'seq' | 'editedAt'
+    > & {
+      _id: Types.ObjectId;
+      attachments?: Pick<Attachment, 'kind' | 'name'>[];
+    },
+  ) {
+    return {
+      success: true,
+      message: 'Đã sửa tin nhắn',
+      data: {
+        messageId: message._id.toString(),
+        conversationId: message.conversationId.toString(),
+        seq: message.seq,
+        content: message.content ?? '',
+        // What the conversation list shows when it is the newest message
+        preview:
+          message.content || attachmentPreview(message.attachments ?? []),
+        ...(message.editedAt ? { editedAt: message.editedAt } : {}),
+      },
+    };
   }
 
   /**

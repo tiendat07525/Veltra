@@ -12,6 +12,7 @@ import {
 import { MessageService } from './message.service';
 import { CreateMessageDto, SignAttachmentDto } from './dto/create-message.dto';
 import { ReactionDto } from './dto/reaction.dto';
+import { EditMessageDto } from './dto/edit-message.dto';
 import { Throttle } from '@nestjs/throttler';
 import { AttachmentService } from './attachment.service';
 import { JwtAuthGuard } from 'src/auth/jwt-auth.guard';
@@ -41,6 +42,21 @@ export class MessageController {
     @Req() req: AuthenticatedRequest,
   ) {
     return this.messageService.sendDirectMessage(dto, req.user._id);
+  }
+
+  // Change the text of my message (within EDIT_WINDOW_MS of sending)
+  @Patch(':messageId')
+  @Throttle({ default: { limit: 30, ttl: 60000 } })
+  async editMessage(
+    @Param('messageId') messageId: string,
+    @Body() dto: EditMessageDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    return this.messageService.editMessage(
+      messageId,
+      req.user._id.toString(),
+      dto.content,
+    );
   }
 
   @Patch(':messageId/revoke')

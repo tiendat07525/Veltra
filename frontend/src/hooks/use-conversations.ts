@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { Conversation, ConversationFilter, ReceiptUpdate } from '@/types/conversation';
-import { Message } from '@/types/message';
+import { Message, MessageEdit } from '@/types/message';
 import { UserBasicInfo, UserUpdatedEvent } from '@/types/user';
 import { conversationService } from '@/services/api/conversation.service';
 import { socketService } from '@/services/socket/socket.service';
@@ -129,6 +129,20 @@ export function useConversations(enabled: boolean = true, currentUserId: string 
       );
     };
 
+    // The newest message was edited: the list shows its new text (the order does not change)
+    const handleMessageEdited = (payload: MessageEdit) => {
+      if (!payload?.conversationId || !payload.messageId) return;
+      setConversations((prev) =>
+        prev.map((c) =>
+          String(c._id) === String(payload.conversationId) &&
+          c.lastMessage &&
+          String(c.lastMessage._id) === String(payload.messageId)
+            ? { ...c, lastMessage: { ...c.lastMessage, content: payload.preview } }
+            : c
+        )
+      );
+    };
+
     // Members, owner or name changed (also how a newly added member learns about the group)
     const handleConversationUpdated = (payload: { conversation?: Conversation }) => {
       const incoming = payload?.conversation;
@@ -163,6 +177,7 @@ export function useConversations(enabled: boolean = true, currentUserId: string 
     socketService.on('connect', handleConnect);
     socketService.on('message:new', handleNewMessage);
     socketService.on('message:revoked', handleRevokeMessageEvent);
+    socketService.on('message:edited', handleMessageEdited);
     socketService.on('conversation:updated', handleConversationUpdated);
     socketService.on('conversation:removed', handleConversationRemoved);
     socketService.on('user:updated', handleUserUpdated);
@@ -171,6 +186,7 @@ export function useConversations(enabled: boolean = true, currentUserId: string 
       socketService.off('connect', handleConnect);
       socketService.off('message:new', handleNewMessage);
       socketService.off('message:revoked', handleRevokeMessageEvent);
+      socketService.off('message:edited', handleMessageEdited);
       socketService.off('conversation:updated', handleConversationUpdated);
       socketService.off('conversation:removed', handleConversationRemoved);
       socketService.off('user:updated', handleUserUpdated);

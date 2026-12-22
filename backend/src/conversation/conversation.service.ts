@@ -20,6 +20,7 @@ import {
   MessageDocument,
   toAttachmentPayload,
   toReactionsPayload,
+  toReplyPayload,
 } from '../messages/schemas/message.schema';
 import { isDuplicateKeyError } from '../common/mongo-errors';
 import { User, UserDocument } from '../users/schemas/user.schema';
@@ -306,6 +307,7 @@ export class ConversationService {
       reactions: msg.reactions?.length
         ? toReactionsPayload(msg.reactions)
         : undefined,
+      replyTo: msg.replyTo ? toReplyPayload(msg.replyTo) : undefined,
     }));
 
     // The extra row only signals that older messages exist; the client pages

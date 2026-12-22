@@ -150,6 +150,41 @@ export function toReactionsPayload(reactions?: Reaction[] | null) {
   }));
 }
 
+// The message a reply quotes, copied at reply time (message_logic.md §4).
+// preview is not changed by later edits; a revoke of the original replaces it.
+@Schema({ _id: false })
+export class ReplyRef {
+  @Prop({ type: Types.ObjectId, ref: 'Message', required: true })
+  messageId: Types.ObjectId;
+
+  @Prop({ type: Number })
+  seq?: number;
+
+  @Prop({ type: Types.ObjectId, ref: 'User', required: true })
+  senderId: Types.ObjectId;
+
+  // At most REPLY_PREVIEW_LENGTH characters of the text, or the files / call summary
+  @Prop({ type: String, required: true })
+  preview: string;
+
+  // The original was revoked (preview then holds "Tin nhắn đã thu hồi")
+  @Prop({ type: Boolean })
+  revoked?: boolean;
+}
+
+export const ReplyRefSchema = SchemaFactory.createForClass(ReplyRef);
+
+// What clients receive for a quoted message
+export function toReplyPayload(reply: ReplyRef) {
+  return {
+    messageId: reply.messageId.toString(),
+    ...(reply.seq !== undefined ? { seq: reply.seq } : {}),
+    senderId: reply.senderId.toString(),
+    preview: reply.preview,
+    ...(reply.revoked ? { revoked: true } : {}),
+  };
+}
+
 @Schema({
   timestamps: true,
 })
@@ -226,6 +261,14 @@ export class Message {
   @Prop({ type: Number })
   reactionsVersion?: number;
 
+  // Set only on replies (never changed afterwards, except by a revoke of the original)
+  @Prop({ type: ReplyRefSchema })
+  replyTo?: ReplyRef;
+
+  // Last edit of the text by the sender (absent = never edited); no edit history is kept
+  @Prop({ type: Date })
+  editedAt?: Date;
+
   createdAt: Date;
   updatedAt: Date;
 }
@@ -262,6 +305,8 @@ export function toMessagePayload(message: MessageDocument) {
           reactionsVersion: raw.reactionsVersion ?? 0,
         }
       : {}),
+    ...(raw.replyTo ? { replyTo: toReplyPayload(raw.replyTo) } : {}),
+    ...(raw.editedAt ? { editedAt: raw.editedAt } : {}),
     seq: raw.seq,
     createdAt: raw.createdAt,
     updatedAt: raw.updatedAt,

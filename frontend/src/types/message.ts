@@ -20,6 +20,30 @@ export interface ReactionUpdate {
   reactionsVersion: number;
 }
 
+// The message a reply quotes (stored with the reply, message_logic.md §4)
+export interface ReplyRef {
+  messageId: string;
+  // Absent only on a quote of a legacy message without seq
+  seq?: number;
+  senderId: string;
+  // Text (at most 100 characters + "…"), files summary or call text; "Tin nhắn đã thu hồi" once revoked
+  preview: string;
+  revoked?: boolean;
+}
+
+// `message:edited` event and the PATCH /message/:id response data
+export interface MessageEdit {
+  messageId: string;
+  conversationId: string;
+  seq?: number;
+  // '' = the caption of a message with files was removed
+  content: string;
+  // What the conversation list shows when it is the newest message
+  preview: string;
+  // Absent only when nothing changed (same text sent again)
+  editedAt?: string;
+}
+
 // Group change recorded as a system message; the actor is senderId
 export type SystemAction =
   | 'member_left'
@@ -69,18 +93,16 @@ export interface Message {
   status?: 'sending' | 'sent' | 'delivered' | 'read' | 'failed';
   // Only on type 'call': a finished call (content holds the server's text for old clients)
   call?: CallRecord;
-  replyTo?: {
-    messageId?: string;
-    senderName?: string;
-    content?: string;
-  };
+  // Only on replies: the quoted message as it was at reply time (a revoke of it replaces preview)
+  replyTo?: ReplyRef;
+  // Last edit of the text by the sender (UTC ISO); absent = never edited
+  editedAt?: string;
   // Absent = none (also on revoked messages)
   reactions?: MessageReaction[];
   reactionsVersion?: number;
   isPinned?: boolean;
   isDeleted?: boolean;
   isRevoked?: boolean;
-  isEdited?: boolean;
   createdAt: string;
   updatedAt?: string;
 }
