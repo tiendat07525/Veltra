@@ -15,17 +15,21 @@ import type {
   GatewaySocket,
   GatewaySocketData,
 } from '../realtime/socket-auth.middleware';
+import { SettingsService } from '../settings/settings.service';
 import {
+  FRAME_MAX_BYTES,
+  FRAME_WINDOW_MS,
   JOIN_LIMIT,
   JOIN_WINDOW_MS,
   SIGNAL_LIMIT,
   SIGNAL_MAX_BYTES,
   SIGNAL_WINDOW_MS,
 } from './call.constants';
-import type { CallRole, CallState } from './call.constants';
+import type { CallRole, CallState, EmotionResult } from './call.constants';
 import { CallService } from './call.service';
+import { EmotionService } from './emotion.service';
 
-type Counter = 'callJoin' | 'callSignal';
+type Counter = 'callJoin' | 'callSignal' | 'callFrame';
 
 // Fixed-window per-socket limit on socket.data; false when this call is over the limit
 function takeToken(
@@ -56,6 +60,20 @@ const callIdOf = (body: unknown) => {
   return typeof id === 'string' ? id : undefined;
 };
 
+// A JPEG (starts with FF D8 FF) of at most FRAME_MAX_BYTES; Socket.IO hands binary over as Buffer
+const jpegOf = (body: unknown): Buffer | undefined => {
+  const image =
+    body && typeof body === 'object'
+      ? (body as { image?: unknown }).image
+      : undefined;
+  if (!Buffer.isBuffer(image)) return undefined;
+  if (image.length < 3 || image.length > FRAME_MAX_BYTES) return undefined;
+  if (image[0] !== 0xff || image[1] !== 0xd8 || image[2] !== 0xff) {
+    return undefined;
+  }
+  return image;
+};
+
 /**
  * Call signaling (realtime.md §4 Calls) on the same Socket.IO server as RealtimeGateway (same auth
  * middleware, same rooms). WebRTC offers / answers / ICE candidates are relayed as opaque data
@@ -68,6 +86,8 @@ export class CallGateway implements OnGatewayDisconnect {
   constructor(
     private readonly callService: CallService,
     private readonly realtime: RealtimeService,
+    private readonly emotion: EmotionService,
+    private readonly settings: SettingsService,
   ) {}
 
   // Bind this socket to the call; repeated by the client as a heartbeat while the call lasts
@@ -160,6 +180,83 @@ export class CallGateway implements OnGatewayDisconnect {
     } catch (err: unknown) {
       this.logger.warn(`[Call] signal lỗi: ${errorMessage(err)}`);
       return ackError('INTERNAL', 'Không thể gửi tín hiệu cuộc gọi');
+    }
+  }
+
+  /**
+   * One frame of my own camera for emotion analysis (message_logic.md §9 Emotion). Only from the
+   * socket bound to an active video call, and only if I agreed (settings.call.emotion = true,
+   * read from the server, never from the payload). The result comes back in the ack and goes to
+   * the peer's bound socket as call:emotion; the frame is not stored.
+   */
+  @SubscribeMessage('call:frame')
+  async handleFrame(
+    @ConnectedSocket() client: GatewaySocket,
+    @MessageBody() body: unknown,
+  ): Promise<SocketAck<EmotionResult>> {
+    const userId = client.data?.user?._id;
+    if (!userId) return ackError('UNAUTHORIZED', 'Chưa xác thực');
+    const callId = callIdOf(body);
+    const role = client.data.callRole;
+    if (!callId || callId !== client.data.callId || !role) {
+      return ackError('NOT_JOINED', 'Chưa vào cuộc gọi');
+    }
+    const image = jpegOf(body);
+    if (!image) return ackError('BAD_REQUEST', 'Ảnh không hợp lệ');
+    if (!this.emotion.isConfigured()) {
+      return ackError(
+        'EMOTION_DISABLED',
+        'Chức năng phân tích cảm xúc chưa được cấu hình',
+      );
+    }
+    if (!takeToken(client.data, 'callFrame', 1, FRAME_WINDOW_MS)) {
+      return ackError('RATE_LIMITED', 'Gửi quá nhanh');
+    }
+    try {
+      const { call } = await this.settings.getSettings(userId);
+      if (call.emotion !== true) {
+        return ackError('EMOTION_OFF', 'Bạn chưa bật phân tích cảm xúc');
+      }
+      const target = await this.callService.frameTarget(
+        callId,
+        role,
+        client.id,
+      );
+      if (!target.ok) {
+        if (target.code !== 'NOT_ACTIVE') {
+          client.data.callId = undefined;
+          client.data.callRole = undefined;
+        }
+        return target.code === 'NOT_ACTIVE'
+          ? ackError('NOT_ACTIVE', 'Cuộc gọi video chưa bắt đầu')
+          : ackError(target.code, 'Không tìm thấy cuộc gọi');
+      }
+      const analyzed = await this.emotion.analyze(image);
+      if (!analyzed.ok) {
+        if (analyzed.code === 'BUSY') {
+          return ackError('EMOTION_BUSY', 'Máy chủ phân tích đang bận');
+        }
+        return analyzed.code === 'DISABLED'
+          ? ackError(
+              'EMOTION_DISABLED',
+              'Chức năng phân tích cảm xúc chưa được cấu hình',
+            )
+          : ackError(
+              'EMOTION_UNAVAILABLE',
+              'Phân tích cảm xúc tạm thời không dùng được',
+            );
+      }
+      if (target.peerSocket) {
+        this.realtime.emitToSocket(target.peerSocket, 'call:emotion', {
+          callId,
+          userId,
+          ...analyzed.result,
+        });
+      }
+      return { ok: true, data: analyzed.result };
+    } catch (err: unknown) {
+      this.logger.warn(`[Call] frame lỗi: ${errorMessage(err)}`);
+      return ackError('INTERNAL', 'Không thể phân tích khung hình');
     }
   }
 

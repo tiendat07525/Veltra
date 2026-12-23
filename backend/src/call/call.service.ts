@@ -379,6 +379,29 @@ export class CallService implements OnApplicationBootstrap, OnModuleDestroy {
     return { ok: true, peerSocket: peer };
   }
 
+  /**
+   * Where the emotion of a frame from `socketId` goes: only the socket bound to an active video
+   * call sends frames; peerSocket is '' while the other party is not joined.
+   */
+  async frameTarget(
+    callId: string,
+    role: CallRole,
+    socketId: string,
+  ): Promise<
+    | { ok: true; peerSocket: string }
+    | { ok: false; code: 'NOT_FOUND' | 'NOT_JOINED' | 'NOT_ACTIVE' }
+  > {
+    const call = await this.callState.get(callId);
+    if (!call) return { ok: false, code: 'NOT_FOUND' };
+    const mine = role === 'caller' ? call.callerSocket : call.calleeSocket;
+    if (mine !== socketId) return { ok: false, code: 'NOT_JOINED' };
+    if (call.state !== 'active' || call.media !== 'video') {
+      return { ok: false, code: 'NOT_ACTIVE' };
+    }
+    const peer = role === 'caller' ? call.calleeSocket : call.callerSocket;
+    return { ok: true, peerSocket: peer ?? '' };
+  }
+
   // A bound socket disconnected: end the call unless that party re-joins within the grace window
   socketLeft(callId: string, role: CallRole, socketId: string) {
     const key = `${callId}:${socketId}`;

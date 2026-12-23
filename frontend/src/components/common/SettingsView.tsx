@@ -68,7 +68,7 @@ function describeUserAgent(ua: string | null): string {
 
 const formatDateTime = (iso: string) => `${formatDate(iso)} · ${formatTime(iso)}`;
 
-type SettingKey = 'browser' | 'sound' | 'doNotDisturb' | 'ringtone' | 'enterToSend';
+type SettingKey = 'browser' | 'sound' | 'doNotDisturb' | 'ringtone' | 'enterToSend' | 'emotion';
 
 interface ToggleRowProps {
   title: string;
@@ -357,6 +357,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 disabled={!loaded}
                 onChange={(enterToSend) => save('enterToSend', { chat: { enterToSend } })}
                 {...toggleErrorProps('enterToSend')}
+              />
+              <ToggleRow
+                title="Phân tích cảm xúc trong cuộc gọi video"
+                description={
+                  settings.call?.emotion === true
+                    ? 'Mỗi 4 giây một ảnh từ camera của bạn được gửi lên máy chủ để đoán cảm xúc (không lưu ảnh); kết quả hiện cho cả hai người'
+                    : 'Đang tắt: camera của bạn không được phân tích, người kia thấy bạn đã tắt'
+                }
+                checked={settings.call?.emotion === true}
+                disabled={!loaded}
+                onChange={(emotion) => save('emotion', { call: { emotion } })}
+                {...toggleErrorProps('emotion')}
               />
             </div>
           )}

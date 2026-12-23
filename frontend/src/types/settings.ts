@@ -27,6 +27,11 @@ export interface UserSettings {
     // true: Enter sends, Shift+Enter new line; false: Ctrl/Cmd+Enter sends, Enter new line
     enterToSend: boolean;
   };
+  call: {
+    // Emotion analysis of my camera in video calls: null = never asked (the first video call asks),
+    // true = agreed, false = refused / turned off (message_logic.md §9 Emotion)
+    emotion: boolean | null;
+  };
   // No sound / browser notifications, not counted in the badges
   mutedConversationIds: string[];
 }
@@ -34,11 +39,14 @@ export interface UserSettings {
 export interface UserSettingsPatch {
   notifications?: Partial<UserSettings['notifications']>;
   chat?: Partial<UserSettings['chat']>;
+  // "Never asked" cannot be set back
+  call?: { emotion?: boolean };
 }
 
 export const DEFAULT_SETTINGS: UserSettings = {
   notifications: { browser: true, sound: true, doNotDisturb: false, ringtone: 'default' },
   chat: { enterToSend: true },
+  call: { emotion: null },
   mutedConversationIds: [],
 };
 

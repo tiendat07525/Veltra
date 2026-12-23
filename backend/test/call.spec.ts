@@ -14,6 +14,10 @@ import {
 } from '../src/call/call.service';
 import type { StoredCall } from '../src/call/call-state.service';
 import {
+  EMOTION_GLOBAL_LIMIT,
+  EMOTION_GLOBAL_WINDOW_MS,
+  FRAME_MAX_BYTES,
+  FRAME_WINDOW_MS,
   PARTY_LEASE_MS,
   RING_TIMEOUT_MS,
   REJOIN_GRACE_MS,
@@ -28,6 +32,7 @@ import {
   parseDeadline,
 } from '../src/call/call-deadlines';
 import { TurnService } from '../src/call/turn.service';
+import { EmotionService } from '../src/call/emotion.service';
 import { StartCallDto } from '../src/call/dto/start-call.dto';
 import { validate } from 'class-validator';
 import { plainToInstance } from 'class-transformer';
@@ -611,6 +616,54 @@ describe('CallService', () => {
       );
     });
   });
+  describe('frameTarget', () => {
+    const video = (over: Partial<StoredCall> = {}) =>
+      ringing({
+        media: 'video',
+        state: 'active',
+        callerSocket: 'sock-a',
+        calleeSocket: 'sock-b',
+        ...over,
+      });
+
+    it('the bound socket of an active video call: the peer socket ("" if not joined)', async () => {
+      callState.get.mockResolvedValue(video());
+      await expect(
+        service.frameTarget(CALL_ID, 'caller', 'sock-a'),
+      ).resolves.toEqual({ ok: true, peerSocket: 'sock-b' });
+      await expect(
+        service.frameTarget(CALL_ID, 'callee', 'sock-b'),
+      ).resolves.toEqual({ ok: true, peerSocket: 'sock-a' });
+
+      callState.get.mockResolvedValue(video({ calleeSocket: undefined }));
+      await expect(
+        service.frameTarget(CALL_ID, 'caller', 'sock-a'),
+      ).resolves.toEqual({ ok: true, peerSocket: '' });
+    });
+
+    it('gone: NOT_FOUND; another socket: NOT_JOINED; ringing or audio: NOT_ACTIVE', async () => {
+      callState.get.mockResolvedValue(null);
+      await expect(
+        service.frameTarget(CALL_ID, 'caller', 'sock-a'),
+      ).resolves.toEqual({ ok: false, code: 'NOT_FOUND' });
+
+      callState.get.mockResolvedValue(video());
+      await expect(
+        service.frameTarget(CALL_ID, 'caller', 'sock-old'),
+      ).resolves.toEqual({ ok: false, code: 'NOT_JOINED' });
+
+      for (const over of [
+        { state: 'ringing' as const },
+        { media: 'audio' as const },
+      ]) {
+        callState.get.mockResolvedValue(video(over));
+        await expect(
+          service.frameTarget(CALL_ID, 'caller', 'sock-a'),
+        ).resolves.toEqual({ ok: false, code: 'NOT_ACTIVE' });
+      }
+    });
+  });
+
   describe('deadlines in Redis (restart / dead instance)', () => {
     const ring = deadlineMember({ kind: 'ring', callId: CALL_ID });
     const lease = (role: 'caller' | 'callee') =>
@@ -855,9 +908,14 @@ describe('CallGateway', () => {
     join: jest.Mock;
     signalTarget: jest.Mock;
     socketLeft: jest.Mock;
+    frameTarget: jest.Mock;
   };
   let realtime: { emitToSocket: jest.Mock };
+  let emotion: { isConfigured: jest.Mock; analyze: jest.Mock };
+  let settings: { getSettings: jest.Mock };
   let gateway: CallGateway;
+  const HAPPY = { status: 'ok', label: 'happiness', confidence: 0.82 };
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
   const socket = (data: Record<string, unknown> = {}) =>
     ({ id: 'sock-1', data: { user: { _id: userId }, ...data } }) as any;
 
@@ -874,9 +932,24 @@ describe('CallGateway', () => {
         .fn()
         .mockResolvedValue({ ok: true, peerSocket: 'peer' }),
       socketLeft: jest.fn(),
+      frameTarget: jest
+        .fn()
+        .mockResolvedValue({ ok: true, peerSocket: 'peer' }),
     };
     realtime = { emitToSocket: jest.fn() };
-    gateway = new CallGateway(callService as any, realtime as any);
+    emotion = {
+      isConfigured: jest.fn().mockReturnValue(true),
+      analyze: jest.fn().mockResolvedValue({ ok: true, result: HAPPY }),
+    };
+    settings = {
+      getSettings: jest.fn().mockResolvedValue({ call: { emotion: true } }),
+    };
+    gateway = new CallGateway(
+      callService as any,
+      realtime as any,
+      emotion as any,
+      settings as any,
+    );
   });
 
   it('join binds the socket and acks the role', async () => {
@@ -971,6 +1044,154 @@ describe('CallGateway', () => {
     expect(realtime.emitToSocket).not.toHaveBeenCalled();
   });
 
+  describe('frame (emotion)', () => {
+    const joined = () => socket({ callId: CALL_ID, callRole: 'caller' });
+
+    it('analyzes my frame, acks the result and sends it to the peer socket', async () => {
+      const client = joined();
+      expect(
+        await gateway.handleFrame(client, { callId: CALL_ID, image: JPEG }),
+      ).toEqual({ ok: true, data: HAPPY });
+      expect(settings.getSettings).toHaveBeenCalledWith(userId);
+      expect(callService.frameTarget).toHaveBeenCalledWith(
+        CALL_ID,
+        'caller',
+        'sock-1',
+      );
+      expect(emotion.analyze).toHaveBeenCalledWith(JPEG);
+      expect(realtime.emitToSocket).toHaveBeenCalledWith(
+        'peer',
+        'call:emotion',
+        { callId: CALL_ID, userId, ...HAPPY },
+      );
+    });
+
+    it('peer not joined: acked, nothing sent', async () => {
+      callService.frameTarget.mockResolvedValueOnce({
+        ok: true,
+        peerSocket: '',
+      });
+      expect(
+        await gateway.handleFrame(joined(), { callId: CALL_ID, image: JPEG }),
+      ).toEqual({ ok: true, data: HAPPY });
+      expect(realtime.emitToSocket).not.toHaveBeenCalled();
+    });
+
+    it('no consent (never asked / refused): EMOTION_OFF, the frame goes nowhere', async () => {
+      for (const consent of [null, false]) {
+        settings.getSettings.mockResolvedValueOnce({
+          call: { emotion: consent },
+        });
+        expect(
+          await gateway.handleFrame(joined(), { callId: CALL_ID, image: JPEG }),
+        ).toMatchObject({ error: { code: 'EMOTION_OFF' } });
+      }
+      expect(emotion.analyze).not.toHaveBeenCalled();
+      expect(realtime.emitToSocket).not.toHaveBeenCalled();
+    });
+
+    it('only from the joined socket, only a JPEG under the size limit', async () => {
+      expect(
+        await gateway.handleFrame({ id: 'x', data: {} } as any, {
+          callId: CALL_ID,
+          image: JPEG,
+        }),
+      ).toMatchObject({ error: { code: 'UNAUTHORIZED' } });
+      expect(
+        await gateway.handleFrame(socket(), { callId: CALL_ID, image: JPEG }),
+      ).toMatchObject({ error: { code: 'NOT_JOINED' } });
+      expect(
+        await gateway.handleFrame(
+          socket({ callId: 'other-call', callRole: 'caller' }),
+          { callId: CALL_ID, image: JPEG },
+        ),
+      ).toMatchObject({ error: { code: 'NOT_JOINED' } });
+
+      const big = Buffer.alloc(FRAME_MAX_BYTES + 1, 0);
+      big.set([0xff, 0xd8, 0xff]);
+      for (const image of [
+        undefined,
+        'ffd8ff',
+        [0xff, 0xd8, 0xff],
+        Buffer.from([0x89, 0x50, 0x4e, 0x47]),
+        Buffer.from([0xff, 0xd8]),
+        big,
+      ]) {
+        expect(
+          await gateway.handleFrame(joined(), { callId: CALL_ID, image }),
+        ).toMatchObject({ error: { code: 'BAD_REQUEST' } });
+      }
+      expect(emotion.analyze).not.toHaveBeenCalled();
+    });
+
+    it('one frame per window per socket', async () => {
+      jest.useFakeTimers({ now: 1_000_000 });
+      try {
+        const client = joined();
+        const send = () =>
+          gateway.handleFrame(client, { callId: CALL_ID, image: JPEG });
+        expect(await send()).toMatchObject({ ok: true });
+        expect(await send()).toMatchObject({
+          error: { code: 'RATE_LIMITED' },
+        });
+        jest.setSystemTime(1_000_000 + FRAME_WINDOW_MS);
+        expect(await send()).toMatchObject({ ok: true });
+        expect(emotion.analyze).toHaveBeenCalledTimes(2);
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('not configured: EMOTION_DISABLED before anything else is read', async () => {
+      emotion.isConfigured.mockReturnValue(false);
+      expect(
+        await gateway.handleFrame(joined(), { callId: CALL_ID, image: JPEG }),
+      ).toMatchObject({ error: { code: 'EMOTION_DISABLED' } });
+      expect(settings.getSettings).not.toHaveBeenCalled();
+    });
+
+    it('call not active / not video keeps the binding; a gone call or replaced socket loses it', async () => {
+      const client = joined();
+      callService.frameTarget.mockResolvedValueOnce({
+        ok: false,
+        code: 'NOT_ACTIVE',
+      });
+      expect(
+        await gateway.handleFrame(client, { callId: CALL_ID, image: JPEG }),
+      ).toMatchObject({ error: { code: 'NOT_ACTIVE' } });
+      expect(client.data.callId).toBe(CALL_ID);
+
+      const other = joined();
+      callService.frameTarget.mockResolvedValueOnce({
+        ok: false,
+        code: 'NOT_JOINED',
+      });
+      expect(
+        await gateway.handleFrame(other, { callId: CALL_ID, image: JPEG }),
+      ).toMatchObject({ error: { code: 'NOT_JOINED' } });
+      expect(other.data.callId).toBeUndefined();
+      expect(emotion.analyze).not.toHaveBeenCalled();
+    });
+
+    it('inference busy / down: an error ack, nothing sent; a thrown error is INTERNAL', async () => {
+      for (const [code, expected] of [
+        ['BUSY', 'EMOTION_BUSY'],
+        ['UNAVAILABLE', 'EMOTION_UNAVAILABLE'],
+        ['DISABLED', 'EMOTION_DISABLED'],
+      ]) {
+        emotion.analyze.mockResolvedValueOnce({ ok: false, code });
+        expect(
+          await gateway.handleFrame(joined(), { callId: CALL_ID, image: JPEG }),
+        ).toMatchObject({ error: { code: expected } });
+      }
+      settings.getSettings.mockRejectedValueOnce(new Error('mongo down'));
+      expect(
+        await gateway.handleFrame(joined(), { callId: CALL_ID, image: JPEG }),
+      ).toMatchObject({ error: { code: 'INTERNAL' } });
+      expect(realtime.emitToSocket).not.toHaveBeenCalled();
+    });
+  });
+
   it('disconnect of a joined socket starts the grace window; others do nothing', () => {
     gateway.handleDisconnect(socket());
     expect(callService.socketLeft).not.toHaveBeenCalled();
@@ -980,5 +1201,169 @@ describe('CallGateway', () => {
       'callee',
       'sock-1',
     );
+  });
+});
+
+describe('EmotionService', () => {
+  const JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 1, 2, 3]);
+  let env: Record<string, string | undefined>;
+  let callState: { takeEmotionSlot: jest.Mock };
+  let fetchMock: jest.Mock;
+  let service: EmotionService;
+  const realFetch = global.fetch;
+  afterEach(() => {
+    global.fetch = realFetch;
+  });
+  const answer = (status: number, body: unknown) =>
+    ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: () => Promise.resolve(body),
+    }) as any;
+
+  beforeEach(() => {
+    env = {
+      EMOTION_API_URL: ' http://127.0.0.1:8765/ ',
+      EMOTION_API_SECRET: 's'.repeat(64),
+    };
+    callState = { takeEmotionSlot: jest.fn().mockResolvedValue(true) };
+    fetchMock = jest
+      .fn()
+      .mockResolvedValue(
+        answer(200, { status: 'ok', label: 'happiness', confidence: 0.8234 }),
+      );
+    global.fetch = fetchMock;
+    service = new EmotionService(
+      { get: (key: string) => env[key] } as any,
+      callState as any,
+    );
+  });
+
+  it('without URL / secret (or a URL that is not http): DISABLED, no request', async () => {
+    for (const over of [
+      { EMOTION_API_URL: undefined },
+      { EMOTION_API_SECRET: ' ' },
+      { EMOTION_API_URL: 'file:///etc/passwd' },
+    ]) {
+      Object.assign(env, over);
+      expect(service.isConfigured()).toBe(false);
+      await expect(service.analyze(JPEG)).resolves.toEqual({
+        ok: false,
+        code: 'DISABLED',
+      });
+      env = {
+        EMOTION_API_URL: 'http://127.0.0.1:8765',
+        EMOTION_API_SECRET: 's'.repeat(64),
+      };
+    }
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('posts the JPEG with the secret after taking a global slot; confidence rounded', async () => {
+    await expect(service.analyze(JPEG)).resolves.toEqual({
+      ok: true,
+      result: { status: 'ok', label: 'happiness', confidence: 0.82 },
+    });
+    expect(callState.takeEmotionSlot).toHaveBeenCalledWith(
+      EMOTION_GLOBAL_LIMIT,
+      EMOTION_GLOBAL_WINDOW_MS,
+    );
+    const [url, init] = fetchMock.mock.calls[0];
+    expect(url).toBe('http://127.0.0.1:8765/infer');
+    expect(init.method).toBe('POST');
+    expect(init.headers).toEqual({
+      'Content-Type': 'image/jpeg',
+      Authorization: `Bearer ${'s'.repeat(64)}`,
+    });
+    expect(Buffer.from(init.body)).toEqual(JPEG);
+  });
+
+  it('global window full: BUSY, no request; Redis down: UNAVAILABLE', async () => {
+    callState.takeEmotionSlot.mockResolvedValueOnce(false);
+    await expect(service.analyze(JPEG)).resolves.toEqual({
+      ok: false,
+      code: 'BUSY',
+    });
+    callState.takeEmotionSlot.mockRejectedValueOnce(new Error('down'));
+    await expect(service.analyze(JPEG)).resolves.toEqual({
+      ok: false,
+      code: 'UNAVAILABLE',
+    });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('429 / 503 are BUSY; other errors, bad JSON and unexpected answers are UNAVAILABLE', async () => {
+    const cases: [unknown, string][] = [
+      [answer(429, {}), 'BUSY'],
+      [answer(503, {}), 'BUSY'],
+      [answer(401, {}), 'UNAVAILABLE'],
+      [answer(500, {}), 'UNAVAILABLE'],
+      [
+        { ok: true, status: 200, json: () => Promise.reject(new Error('x')) },
+        'UNAVAILABLE',
+      ],
+      [
+        answer(200, { status: 'ok', label: 'anger', confidence: 0.9 }),
+        'UNAVAILABLE',
+      ],
+      [
+        answer(200, { status: 'ok', label: 'fear', confidence: 1.5 }),
+        'UNAVAILABLE',
+      ],
+      [answer(200, { status: 'happy' }), 'UNAVAILABLE'],
+    ];
+    for (const [res, code] of cases) {
+      fetchMock.mockResolvedValueOnce(res);
+      await expect(service.analyze(JPEG)).resolves.toEqual({ ok: false, code });
+    }
+    fetchMock.mockRejectedValueOnce(new Error('ECONNREFUSED'));
+    await expect(service.analyze(JPEG)).resolves.toEqual({
+      ok: false,
+      code: 'UNAVAILABLE',
+    });
+  });
+
+  it('parse: no_face without label; uncertain keeps the label', () => {
+    expect(
+      EmotionService.parse({
+        status: 'no_face',
+        label: null,
+        confidence: null,
+      }),
+    ).toEqual({ status: 'no_face', label: null, confidence: null });
+    expect(
+      EmotionService.parse({
+        status: 'uncertain',
+        label: 'fear',
+        confidence: 0.41,
+      }),
+    ).toEqual({ status: 'uncertain', label: 'fear', confidence: 0.41 });
+    expect(EmotionService.parse(null)).toBeNull();
+    expect(EmotionService.parse({ status: 'ok', label: 'fear' })).toBeNull();
+  });
+
+  it('one request at a time; a third one while two are waiting is BUSY', async () => {
+    let release!: () => void;
+    fetchMock.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          release = () =>
+            resolve(
+              answer(200, { status: 'no_face', label: null, confidence: null }),
+            );
+        }),
+    );
+    const first = service.analyze(JPEG);
+    const second = service.analyze(JPEG);
+    await expect(service.analyze(JPEG)).resolves.toEqual({
+      ok: false,
+      code: 'BUSY',
+    });
+    await new Promise((r) => setImmediate(r));
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    release();
+    await expect(first).resolves.toMatchObject({ ok: true });
+    await expect(second).resolves.toMatchObject({ ok: true });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
   });
 });

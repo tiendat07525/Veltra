@@ -9,6 +9,7 @@ const applyPatch = (current: UserSettings, patch: UserSettingsPatch): UserSettin
   ...current,
   notifications: { ...current.notifications, ...patch.notifications },
   chat: { ...current.chat, ...patch.chat },
+  call: { ...current.call, ...patch.call },
 });
 
 /**

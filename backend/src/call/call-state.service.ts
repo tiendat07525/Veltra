@@ -5,6 +5,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { randomUUID } from 'crypto';
 import { createClient } from 'redis';
 import type { CallMedia, CallRole, CallState } from './call.constants';
 
@@ -120,6 +121,18 @@ for i = 1, #due, 2 do redis.call('ZREM', KEYS[1], due[i]) end
 return due
 `;
 
+// Emotion inference requests of the last window (sliding log: member = time:uuid, score = time)
+const EMOTION_SLOTS_KEY = 'call:emotion:slots';
+
+// KEYS: slots. ARGV: now (ms), window (ms), limit, member. 1 = taken, 0 = the window is full.
+const TAKE_SLOT = `
+redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', tonumber(ARGV[1]) - tonumber(ARGV[2]))
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[3]) then return 0 end
+redis.call('ZADD', KEYS[1], ARGV[1], ARGV[4])
+redis.call('PEXPIRE', KEYS[1], ARGV[2])
+return 1
+`;
+
 const toCall = (fields: Record<string, string>): StoredCall | null =>
   fields && fields.id
     ? {
@@ -228,6 +241,29 @@ export class CallStateService implements OnModuleInit, OnModuleDestroy {
       ],
     })) as string[] | null;
     return reply ? toCall(pairsToObject(reply)) : null;
+  }
+
+  /**
+   * One request to the emotion inference API, if fewer than `limit` were taken in the last
+   * `windowMs` (sliding log in the ZSET call:emotion:slots, shared by all instances).
+   * `key` only for tests.
+   */
+  async takeEmotionSlot(
+    limit: number,
+    windowMs: number,
+    now = Date.now(),
+    key = EMOTION_SLOTS_KEY,
+  ): Promise<boolean> {
+    const taken = (await this.client.eval(TAKE_SLOT, {
+      keys: [key],
+      arguments: [
+        String(now),
+        String(windowMs),
+        String(limit),
+        `${now}:${randomUUID()}`,
+      ],
+    })) as number;
+    return taken === 1;
   }
 
   async get(callId: string): Promise<StoredCall | null> {

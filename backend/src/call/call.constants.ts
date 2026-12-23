@@ -24,6 +24,33 @@ export const SIGNAL_WINDOW_MS = 1_000;
 // call:join: at most JOIN_LIMIT per socket per window
 export const JOIN_LIMIT = 10;
 export const JOIN_WINDOW_MS = 10_000;
+// call:frame (emotion analysis): one JPEG at most this long, at most one per socket per window.
+// The client sends one every 4 s; the window is a bit shorter for timer jitter.
+export const FRAME_MAX_BYTES = 200_000;
+export const FRAME_WINDOW_MS = 3_500;
+// The inference API (facial-emotion-viz inference_api.py) takes at most 30 requests per sliding
+// 60 s and one at a time per process: the same limit for all backend instances (Redis), and
+// requests from this instance one at a time with at most FRAME_QUEUE_MAX waiting
+export const EMOTION_GLOBAL_LIMIT = 30;
+export const EMOTION_GLOBAL_WINDOW_MS = 60_000;
+export const FRAME_QUEUE_MAX = 2;
+export const EMOTION_REQUEST_TIMEOUT_MS = 3_000;
+// Classes of the model, in its output order; what call:emotion may carry as label
+export const EMOTION_LABELS = [
+  'disgust',
+  'happiness',
+  'repression',
+  'surprise',
+  'fear',
+  'sadness',
+] as const;
+export type EmotionLabel = (typeof EMOTION_LABELS)[number];
+export type EmotionStatus = 'ok' | 'uncertain' | 'no_face';
+export interface EmotionResult {
+  status: EmotionStatus;
+  label: EmotionLabel | null;
+  confidence: number | null;
+}
 
 export const CALL_MEDIA = ['audio', 'video'] as const;
 export type CallMedia = (typeof CALL_MEDIA)[number];

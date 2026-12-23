@@ -21,5 +21,7 @@ import { SettingsService } from './settings.service';
   ],
   controllers: [SettingsController],
   providers: [SettingsService],
+  // CallGateway: consent for emotion analysis
+  exports: [SettingsService],
 })
 export class SettingsModule {}

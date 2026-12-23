@@ -33,6 +33,13 @@ export class ChatSettingsDto {
   enterToSend?: boolean;
 }
 
+export class CallSettingsDto {
+  // true = agreed, false = refused / turned off; "never asked" is not something to set
+  @IsOptional()
+  @IsBoolean()
+  emotion?: boolean;
+}
+
 // Partial update: only the fields sent change. Muted conversations have their own routes.
 export class UpdateSettingsDto {
   @IsOptional()
@@ -46,4 +53,10 @@ export class UpdateSettingsDto {
   @ValidateNested()
   @Type(() => ChatSettingsDto)
   chat?: ChatSettingsDto;
+
+  @IsOptional()
+  @IsObject()
+  @ValidateNested()
+  @Type(() => CallSettingsDto)
+  call?: CallSettingsDto;
 }

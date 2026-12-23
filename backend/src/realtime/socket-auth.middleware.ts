@@ -32,6 +32,9 @@ export interface GatewaySocketData {
   callJoinCount?: number;
   callSignalWindowStart?: number;
   callSignalCount?: number;
+  // call:frame accepted in the current window (one per FRAME_WINDOW_MS)
+  callFrameWindowStart?: number;
+  callFrameCount?: number;
 }
 
 export type GatewaySocket = Socket<
