@@ -25,6 +25,7 @@ import { useBrowserNotifications } from '@/hooks/use-browser-notifications';
 import { useSettings } from '@/hooks/use-settings';
 import { NotificationItem } from '@/types/notification';
 import { useCall } from '@/hooks/use-call';
+import { useCallEmotion } from '@/hooks/use-call-emotion';
 import { CallScreen } from '@/components/call/CallScreen';
 
 export function VeltraClientApp() {
@@ -68,6 +69,12 @@ export function VeltraClientApp() {
     currentUserId: chat.currentUser?._id ?? null,
     settings: settingsHook.settings,
     mutedConversationIds,
+  });
+  // Emotion analysis of video calls (consent in settings.call.emotion)
+  const callEmotion = useCallEmotion({
+    view: call.view,
+    consent: settingsHook.settings.call?.emotion ?? null,
+    setConsent: (emotion) => settingsHook.update({ call: { emotion } }),
   });
 
   // ChatTab shows a failure under the chat header
@@ -288,6 +295,7 @@ export function VeltraClientApp() {
           onSwitchMic={call.switchMic}
           onSwitchCamera={call.switchCamera}
           onFlipCamera={call.flipCamera}
+          emotion={callEmotion}
         />
       )}
     </div>

@@ -25,6 +25,7 @@ describe('SettingsService', () => {
       ringtone: 'default',
     },
     chat: { enterToSend: true },
+    call: { emotion: null as boolean | null },
     mutedConversationIds: [] as string[],
   };
 
@@ -91,6 +92,23 @@ describe('SettingsService', () => {
       });
     });
 
+    it('emotion consent: null when never asked, the stored boolean otherwise', async () => {
+      for (const [stored, expected] of [
+        [{}, null],
+        [{ emotion: true }, true],
+        [{ emotion: false }, false],
+        [{ emotion: 'yes' }, null],
+      ] as const) {
+        userModel.findById.mockReturnValue(
+          chain({ _id: me, settings: { call: stored } }),
+        );
+        await expect(service.getSettings(userId)).resolves.toEqual({
+          ...DEFAULTS,
+          call: { emotion: expected },
+        });
+      }
+    });
+
     it('404 for a missing user, 400 for a malformed id', async () => {
       userModel.findById.mockReturnValue(chain(null));
       await expect(service.getSettings(userId)).rejects.toThrow(
@@ -149,6 +167,21 @@ describe('SettingsService', () => {
       expect((await service.getSettings(userId)).notifications.ringtone).toBe(
         'default',
       );
+    });
+
+    it('sets the emotion consent', async () => {
+      userModel.findOneAndUpdate.mockReturnValue(
+        chain({ settings: { call: { emotion: false } } }),
+      );
+
+      const result = await service.update(userId, {
+        call: { emotion: false },
+      });
+
+      expect(writeCall()[1]).toEqual({
+        $set: { 'settings.call.emotion': false },
+      });
+      expect(result.call).toEqual({ emotion: false });
     });
 
     it('an empty body writes and emits nothing', async () => {
@@ -252,6 +285,11 @@ describe('UpdateSettingsDto', () => {
     );
   });
 
+  it('accepts the emotion consent as a boolean', async () => {
+    expect(await errorsFor({ call: { emotion: true } })).toHaveLength(0);
+    expect(await errorsFor({ call: { emotion: false } })).toHaveLength(0);
+  });
+
   it('accepts every offered ringtone', async () => {
     for (const ringtone of RINGTONES) {
       expect(await errorsFor({ notifications: { ringtone } })).toHaveLength(0);
@@ -265,6 +303,8 @@ describe('UpdateSettingsDto', () => {
     ['a section that is not an object', { chat: true }],
     ['a ringtone not offered', { notifications: { ringtone: 'siren' } }],
     ['a ringtone that is not a string', { notifications: { ringtone: 1 } }],
+    ['an emotion consent that is not a boolean', { call: { emotion: 'yes' } }],
+    ['an unknown call field', { call: { record: true } }],
   ])('rejects %s', async (_label, body) => {
     expect((await errorsFor(body)).length).toBeGreaterThan(0);
   });

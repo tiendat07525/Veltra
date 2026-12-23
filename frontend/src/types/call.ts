@@ -64,4 +64,21 @@ export type CallSignal =
   | { type: 'answer'; sid: string; sdp: string }
   | { type: 'candidate'; sid: string; candidate: RTCIceCandidateInit }
   // My mic / camera switched on or off, so the other side can show it
-  | { type: 'state'; micMuted: boolean; cameraOff?: boolean };
+  | { type: 'state'; micMuted: boolean; cameraOff?: boolean }
+  // Emotion analysis of my camera turned off (settings or the 😊 button) / on again
+  | { type: 'emotion'; off: boolean };
+
+// Emotion of one camera frame (call:frame ack, call:emotion), message_logic.md §9 Emotion
+export const EMOTION_LABELS = ['disgust', 'happiness', 'repression', 'surprise', 'fear', 'sadness'] as const;
+export type EmotionLabel = (typeof EMOTION_LABELS)[number];
+export interface EmotionResult {
+  // ok: a label above the model's confidence threshold; uncertain: below it; no_face: none found
+  status: 'ok' | 'uncertain' | 'no_face';
+  label: EmotionLabel | null;
+  confidence: number | null;
+}
+// call:emotion: the other party's last frame
+export interface CallEmotionEvent extends EmotionResult {
+  callId: string;
+  userId: string;
+}

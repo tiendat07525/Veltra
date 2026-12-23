@@ -213,6 +213,9 @@ describe('useCall: incoming', () => {
     expect(peers[0].handle).toHaveBeenCalledWith({ type: 'offer', sid: 's', sdp: 'o' });
     emit('call:signal', { callId: 'call-1', data: { type: 'state', micMuted: true } });
     expect(result.current.view?.remoteMicMuted).toBe(true);
+    // Emotion on / off belongs to use-call-emotion, not to the WebRTC connection
+    emit('call:signal', { callId: 'call-1', data: { type: 'emotion', off: true } });
+    expect(peers[0].handle).toHaveBeenCalledTimes(1);
     // Signals of another call are ignored
     emit('call:signal', { callId: 'other', data: { type: 'offer', sid: 'x', sdp: 'o' } });
     expect(peers[0].handle).toHaveBeenCalledTimes(1);

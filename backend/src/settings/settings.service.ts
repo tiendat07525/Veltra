@@ -22,6 +22,7 @@ import { UpdateSettingsDto } from './dto/update-settings.dto';
 type StoredSettings = Partial<{
   notifications: Partial<UserSettings['notifications']>;
   chat: Partial<UserSettings['chat']>;
+  call: Partial<UserSettings['call']>;
   mutedConversationIds: Types.ObjectId[];
 }>;
 
@@ -39,6 +40,11 @@ export function toSettingsPayload(stored?: StoredSettings | null) {
     },
     chat: {
       enterToSend: stored?.chat?.enterToSend ?? true,
+    },
+    call: {
+      // null: never asked
+      emotion:
+        typeof stored?.call?.emotion === 'boolean' ? stored.call.emotion : null,
     },
     mutedConversationIds: (stored?.mutedConversationIds ?? []).map((id) =>
       id.toString(),
@@ -79,6 +85,7 @@ export class SettingsService {
     for (const [section, values] of [
       ['notifications', dto.notifications],
       ['chat', dto.chat],
+      ['call', dto.call],
     ] as const) {
       for (const [key, value] of Object.entries(values ?? {})) {
         if (typeof value === 'boolean' || typeof value === 'string') {

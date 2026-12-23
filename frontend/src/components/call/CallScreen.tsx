@@ -1,11 +1,13 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { Mic, MicOff, Phone, PhoneOff, Settings2, SwitchCamera, Video, VideoOff, Volume2 } from 'lucide-react';
+import { Mic, MicOff, Phone, PhoneOff, Settings2, Smile, SwitchCamera, Video, VideoOff, Volume2 } from 'lucide-react';
 import { CallDevicePanel } from './CallDevicePanel';
 import { UserAvatar } from '@/components/ui/UserAvatar';
 import { formatCallDuration, mediaLabel } from '@/lib/call-format';
+import { emotionText } from '@/lib/call-emotion';
 import type { CallView } from '@/hooks/use-call';
+import type { CallEmotionState } from '@/hooks/use-call-emotion';
 
 interface CallScreenProps {
   view: CallView;
@@ -19,6 +21,8 @@ interface CallScreenProps {
   onSwitchMic?: (deviceId: string) => Promise<void>;
   onSwitchCamera?: (deviceId: string) => Promise<void>;
   onFlipCamera?: () => Promise<void>;
+  // Emotion analysis of video calls (use-call-emotion); left out: no emotion UI
+  emotion?: CallEmotionState;
 }
 
 type SinkAudio = HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
@@ -129,6 +133,7 @@ export const CallScreen: React.FC<CallScreenProps> = ({
   onSwitchMic,
   onSwitchCamera,
   onFlipCamera,
+  emotion,
 }) => {
   const name = view.peer.displayName || view.peer.username;
   const audioRef = useRef<SinkAudio>(null);
@@ -307,6 +312,10 @@ export const CallScreen: React.FC<CallScreenProps> = ({
     const localShown = hasVideo(view.localStream) && !view.cameraOff;
     // Before the other side's picture: my own camera fills the screen
     const localFull = !inCall && localShown;
+    const emotionShown = !!emotion && view.phase === 'connected';
+    const peerEmotion =
+      emotionShown &&
+      (emotion.peerOff ? `${name} đã tắt phân tích cảm xúc` : emotion.peer ? `${name}: ${emotionText(emotion.peer)}` : null);
     return (
       <div
         role="dialog"
@@ -319,7 +328,22 @@ export const CallScreen: React.FC<CallScreenProps> = ({
           <VideoTile stream={view.localStream!} mirrored={mirrored} className="absolute inset-0 w-full h-full object-cover opacity-60" />
         )}
 
-        <div className="absolute inset-x-0 top-0 bg-gradient-to-b from-black/70 to-transparent px-6 pt-8 pb-10 flex flex-col items-center text-center">
+        {emotionShown && (
+          <button
+            type="button"
+            onClick={emotion.toggle}
+            className={`absolute right-3 top-3 z-10 w-10 h-10 rounded-full flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-white ${
+              emotion.on ? 'bg-white/15 hover:bg-white/25' : 'bg-white text-[#0f1020]'
+            }`}
+            aria-label={emotion.on ? 'Tắt phân tích cảm xúc' : 'Bật phân tích cảm xúc'}
+            aria-pressed={!emotion.on}
+            title={emotion.on ? 'Tắt phân tích cảm xúc' : 'Bật phân tích cảm xúc'}
+          >
+            <Smile className="w-5 h-5" />
+          </button>
+        )}
+
+        <div className="absolute inset-x-0 top-0 bg-gradient-to-b from-black/70 to-transparent px-14 pt-8 pb-10 flex flex-col items-center text-center">
           {!remoteShown && (
             <div className={`mb-4 ${view.phase === 'outgoing' ? 'animate-pulse' : ''}`}>
               <UserAvatar src={view.peer.avatarUrl ?? undefined} name={name} size="xl" />
@@ -336,7 +360,13 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             </p>
           )}
           {remoteMicNote}
+          {peerEmotion && (
+            <p className="mt-2 rounded-full bg-black/45 px-3 py-1 text-xs" aria-live="polite">
+              {peerEmotion}
+            </p>
+          )}
           {deviceNote}
+          {emotionShown && emotion.problem && <p className="mt-2 text-xs text-amber-300">{emotion.problem}</p>}
           <RemoteAudio stream={view.remoteStream} audioRef={audioRef} sinkId={speakerId} />
         </div>
 
@@ -347,6 +377,44 @@ export const CallScreen: React.FC<CallScreenProps> = ({
             ) : (
               <VideoOff className="w-6 h-6 text-white/60" aria-label="Camera của bạn đang tắt" />
             )}
+            {emotionShown && emotion.on && emotion.mine && localShown && (
+              <p className="absolute inset-x-0 bottom-0 bg-black/55 px-1 py-1 text-center text-[11px] truncate">
+                Bạn: {emotionText(emotion.mine, true)}
+              </p>
+            )}
+          </div>
+        )}
+
+        {emotionShown && emotion.askConsent && (
+          <div
+            role="alertdialog"
+            aria-labelledby="emotion-consent-title"
+            aria-describedby="emotion-consent-text"
+            className="absolute inset-x-4 top-1/3 z-20 mx-auto max-w-sm rounded-2xl bg-[#14162a]/95 p-4 shadow-xl ring-1 ring-white/15"
+          >
+            <h3 id="emotion-consent-title" className="text-sm font-semibold">
+              Bật phân tích cảm xúc?
+            </h3>
+            <p id="emotion-consent-text" className="mt-1 text-xs text-white/75">
+              Mỗi 4 giây, một ảnh từ camera của bạn được gửi lên máy chủ Veltra để đoán cảm xúc, ảnh không được
+              lưu. Kết quả hiện cho bạn và {name}. Đổi lại được trong Cài đặt.
+            </p>
+            <div className="mt-3 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => emotion.answerConsent(false)}
+                className="rounded-full bg-white/15 hover:bg-white/25 px-4 py-1.5 text-xs font-semibold"
+              >
+                Không
+              </button>
+              <button
+                type="button"
+                onClick={() => emotion.answerConsent(true)}
+                className="rounded-full bg-green-600 hover:bg-green-500 px-4 py-1.5 text-xs font-semibold"
+              >
+                Đồng ý
+              </button>
+            </div>
           </div>
         )}
 

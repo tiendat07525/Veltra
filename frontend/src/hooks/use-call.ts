@@ -595,6 +595,8 @@ export function useCall({ enabled, currentUserId, settings, mutedConversationIds
         patchView({ remoteMicMuted: !!data.micMuted, remoteCameraOff: !!data.cameraOff });
         return;
       }
+      // Emotion analysis on / off: use-call-emotion
+      if (data.type === 'emotion') return;
       void session.peer.handle(data).catch(() => undefined);
     };
 

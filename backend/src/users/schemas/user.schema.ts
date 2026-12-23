@@ -46,6 +46,16 @@ export class ChatSettings {
 
 export const ChatSettingsSchema = SchemaFactory.createForClass(ChatSettings);
 
+@Schema({ _id: false })
+export class CallSettings {
+  // Emotion analysis of my camera in video calls (message_logic.md §9 Emotion).
+  // Absent = never asked (the first video call asks), true = agreed, false = refused / turned off
+  @Prop({ type: Boolean })
+  emotion?: boolean;
+}
+
+export const CallSettingsSchema = SchemaFactory.createForClass(CallSettings);
+
 export const MAX_MUTED_CONVERSATIONS = 500;
 
 @Schema({ _id: false })
@@ -55,6 +65,9 @@ export class UserSettings {
 
   @Prop({ type: ChatSettingsSchema, default: () => ({}) })
   chat: ChatSettings;
+
+  @Prop({ type: CallSettingsSchema, default: () => ({}) })
+  call: CallSettings;
 
   // Conversations without sound / browser notifications, not counted in the badges.
   // Private to the user; ids of conversations they left may remain (harmless).
