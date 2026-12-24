@@ -19,11 +19,18 @@ import { SessionService } from '../session.service';
 import { usernameProblem } from '../dto/credential-rules';
 import { RealtimeService } from 'src/realtime/realtime.service';
 import { announceOwnProfileChanged } from '../own-profile-changed';
-import { GoogleIdTokenService } from './google-id-token.service';
+import {
+  GoogleIdTokenService,
+  GoogleIdentity,
+} from './google-id-token.service';
 
 export const GOOGLE_SIGNUP_TTL_SECONDS = 10 * 60;
 export const GOOGLE_EMAIL_TAKEN =
   'Email này đã có tài khoản Veltra. Hãy đăng nhập bằng mật khẩu rồi liên kết Google trong Cài đặt → Bảo mật.';
+export const GOOGLE_EMAIL_UNVERIFIED_ACCOUNT =
+  'Email này đã có tài khoản Veltra nhưng chưa được xác thực. Hãy đăng nhập bằng mật khẩu rồi xác thực email hoặc liên kết Google trong Cài đặt → Bảo mật.';
+export const GOOGLE_EMAIL_LINKED_ELSEWHERE =
+  'Tài khoản Veltra có email này đã liên kết với một tài khoản Google khác';
 export const GOOGLE_ACCOUNT_TAKEN =
   'Tài khoản Google này đã liên kết với một tài khoản Veltra khác';
 const SIGNUP_EXPIRED = 'Phiên đăng ký bằng Google đã hết hạn, hãy thử lại';
@@ -32,6 +39,20 @@ const USERNAME_TAKEN = 'Tên đăng nhập đã được sử dụng';
 const sha256 = (value: string) =>
   crypto.createHash('sha256').update(value).digest('hex');
 const signupKey = (tokenHash: string) => `google-signup:${tokenHash}`;
+
+/**
+ * Google is the authority for this address: a Gmail address, or a Google Workspace account
+ * (`hd`) of that very domain. Other Google accounts only proved the address once, at sign-up,
+ * and may no longer control it.
+ */
+export const isGoogleAuthoritative = ({ email, hd }: GoogleIdentity) => {
+  const domain = email.slice(email.lastIndexOf('@') + 1);
+  return (
+    domain === 'gmail.com' ||
+    domain === 'googlemail.com' ||
+    (!!hd && domain === hd)
+  );
+};
 
 interface PendingSignup {
   sub: string;
@@ -42,9 +63,12 @@ interface PendingSignup {
 /**
  * Sign-in with Google (Google Identity Services ID token, GoogleIdTokenService).
  * - A linked account (googleId) signs in; two-step verification still applies.
- * - An email that already has an account is never merged automatically: the owner signs in
- *   with the password and links Google in the settings (otherwise whoever controls the Google
- *   account would take over an account made by someone else with that address).
+ * - An email that already has an account is linked automatically, then signs in the same way,
+ *   only when Google is the authority for the address (isGoogleAuthoritative), the Veltra
+ *   account has verified it (emailVerifiedAt: an unverified account may have been made by
+ *   someone else with that address, waiting for its owner to link it) and no other Google
+ *   account is linked. Otherwise 409: the owner signs in with the password and links Google
+ *   in the settings.
  * - A new email: the client asks for a username, then POST /auth/google/register creates the
  *   account (no password, email verified by Google).
  */
@@ -68,8 +92,29 @@ export class GoogleAuthService {
     if (user) {
       return this.authService.finishLogin(user, userAgent, ipAddress);
     }
-    if (await this.userModel.exists({ email: identity.email })) {
-      throw new ConflictException(GOOGLE_EMAIL_TAKEN);
+    const sameEmail = await this.userModel
+      .findOne({ email: identity.email })
+      .select('+googleId username email phone emailVerifiedAt')
+      .lean<{
+        _id: Types.ObjectId;
+        username: string;
+        email: string;
+        phone?: string;
+        googleId?: string;
+        emailVerifiedAt?: Date;
+      }>();
+    if (sameEmail) {
+      await this.linkByEmail(sameEmail, identity);
+      return this.authService.finishLogin(
+        {
+          _id: sameEmail._id,
+          username: sameEmail.username,
+          email: sameEmail.email,
+          phone: sameEmail.phone,
+        },
+        userAgent,
+        ipAddress,
+      );
     }
 
     const signupToken = crypto.randomBytes(32).toString('hex');
@@ -136,6 +181,56 @@ export class GoogleAuthService {
     }
     await this.sessionService.deleteKey(key);
     return this.authService.finishLogin(user, userAgent, ipAddress);
+  }
+
+  // Sign-in with an email that already has an account (rules in the class comment)
+  private async linkByEmail(
+    user: {
+      _id: Types.ObjectId;
+      googleId?: string;
+      emailVerifiedAt?: Date;
+    },
+    identity: GoogleIdentity,
+  ) {
+    if (user.googleId)
+      throw new ConflictException(GOOGLE_EMAIL_LINKED_ELSEWHERE);
+    if (!isGoogleAuthoritative(identity)) {
+      throw new ConflictException(GOOGLE_EMAIL_TAKEN);
+    }
+    if (!user.emailVerifiedAt) {
+      throw new ConflictException(GOOGLE_EMAIL_UNVERIFIED_ACCOUNT);
+    }
+    let modifiedCount: number;
+    try {
+      ({ modifiedCount } = await this.userModel.updateOne(
+        {
+          _id: user._id,
+          email: identity.email,
+          googleId: { $exists: false },
+          emailVerifiedAt: { $type: 'date' },
+        },
+        { $set: { googleId: identity.sub } },
+      ));
+    } catch (err: unknown) {
+      // The Google account was linked elsewhere meanwhile
+      if (isDuplicateKeyError(err))
+        throw new ConflictException(GOOGLE_ACCOUNT_TAKEN);
+      throw err;
+    }
+    if (modifiedCount === 0) {
+      // Changed meanwhile: fine only if a concurrent sign-in linked this very Google account
+      const linked = await this.userModel.exists({
+        _id: user._id,
+        googleId: identity.sub,
+      });
+      if (!linked) throw new ConflictException(GOOGLE_EMAIL_LINKED_ELSEWHERE);
+      return;
+    }
+    await announceOwnProfileChanged(
+      this.userModel,
+      this.realtimeService,
+      user._id,
+    );
   }
 
   // Settings: link a Google account to the signed-in account (its password confirms it)

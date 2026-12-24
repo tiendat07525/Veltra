@@ -31,6 +31,8 @@ export interface GoogleIdentity {
   sub: string;
   email: string;
   name?: string;
+  // Google Workspace domain of the account (absent for consumer accounts)
+  hd?: string;
 }
 
 interface Jwk {
@@ -133,6 +135,9 @@ export class GoogleIdTokenService {
       sub: payload.sub,
       email: payload.email.trim().toLowerCase(),
       name: typeof payload.name === 'string' ? payload.name : undefined,
+      ...(typeof payload.hd === 'string' && payload.hd
+        ? { hd: payload.hd.trim().toLowerCase() }
+        : {}),
     };
   }
 
