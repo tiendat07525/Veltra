@@ -1,7 +1,7 @@
 'use client';
 
 import React from 'react';
-import { ArrowLeft, Bell, BellOff, Info, Phone, Search, Video } from 'lucide-react';
+import { ArrowLeft, PanelRight, Phone, Search, UserPlus, Video } from 'lucide-react';
 import type { CallMedia } from '@/types/call';
 import { Conversation, ConversationParticipant } from '@/types/conversation';
 import { UserAvatar } from '@/components/ui/UserAvatar';
@@ -15,11 +15,11 @@ interface ChatHeaderProps {
   currentUserId: string;
   onlineIds?: Set<string>;
   onBackMobile: () => void;
-  // Groups only: opens the group info panel
-  onOpenGroupInfo?: () => void;
-  // Per-conversation mute (settings)
-  isMuted?: boolean;
-  onToggleMute?: () => void;
+  // Info panel on the right (mute, pins, members, files): open / close
+  onToggleInfo?: () => void;
+  infoOpen?: boolean;
+  // Groups, owner only: opens the panel at "Thêm thành viên"
+  onAddMembers?: () => void;
   // Direct conversations: start a call; disabled while a call of mine is on screen
   onStartCall?: (media: CallMedia) => void;
   callDisabled?: boolean;
@@ -38,9 +38,9 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
   currentUserId,
   onlineIds,
   onBackMobile,
-  onOpenGroupInfo,
-  isMuted = false,
-  onToggleMute,
+  onToggleInfo,
+  infoOpen = false,
+  onAddMembers,
   onStartCall,
   callDisabled = false,
   lastSeenById,
@@ -87,6 +87,17 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         </p>
       </div>
 
+      {conversation.type === 'group' && onAddMembers && (
+        <button
+          type="button"
+          onClick={onAddMembers}
+          className="p-2.5 rounded-xl text-fg-muted hover:text-accent hover:bg-accent-soft transition-colors"
+          title="Thêm thành viên"
+          aria-label="Thêm thành viên"
+        >
+          <UserPlus className="w-5 h-5" />
+        </button>
+      )}
       {onToggleSearch && (
         <button
           type="button"
@@ -126,30 +137,18 @@ export const ChatHeader: React.FC<ChatHeaderProps> = ({
         </button>
       )}
 
-      {onToggleMute && (
+      {onToggleInfo && (
         <button
           type="button"
-          onClick={onToggleMute}
+          onClick={onToggleInfo}
           className={`p-2.5 rounded-xl transition-colors ${
-            isMuted ? 'text-accent bg-accent-soft' : 'text-fg-muted hover:text-accent hover:bg-accent-soft'
+            infoOpen ? 'text-accent bg-accent-soft' : 'text-fg-muted hover:text-accent hover:bg-accent-soft'
           }`}
-          title={isMuted ? 'Bật thông báo' : 'Tắt thông báo'}
-          aria-label={isMuted ? 'Bật thông báo' : 'Tắt thông báo'}
-          aria-pressed={isMuted}
+          title={conversation.type === 'group' ? 'Thông tin nhóm' : 'Thông tin hội thoại'}
+          aria-label={conversation.type === 'group' ? 'Thông tin nhóm' : 'Thông tin hội thoại'}
+          aria-pressed={infoOpen}
         >
-          {isMuted ? <BellOff className="w-5 h-5" /> : <Bell className="w-5 h-5" />}
-        </button>
-      )}
-
-      {conversation.type === 'group' && onOpenGroupInfo && (
-        <button
-          type="button"
-          onClick={onOpenGroupInfo}
-          className="p-2.5 rounded-xl text-fg-muted hover:text-accent hover:bg-accent-soft transition-colors"
-          title="Thông tin nhóm"
-          aria-label="Thông tin nhóm"
-        >
-          <Info className="w-5 h-5" />
+          <PanelRight className="w-5 h-5" />
         </button>
       )}
     </header>

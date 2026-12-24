@@ -329,3 +329,10 @@ MessageSchema.index(
 // Not partial: queries that only sort by seq must be able to use it. Every message
 // must have a seq before it is built (backfill runbook in data_model.md).
 MessageSchema.index({ conversationId: 1, seq: 1 }, { unique: true });
+
+// Files of a conversation by kind, newest first (info panel, ConversationService.listAttachments).
+// Partial: only messages that have files (most messages have none, revoked ones lost theirs).
+MessageSchema.index(
+  { conversationId: 1, 'attachments.kind': 1, seq: -1 },
+  { partialFilterExpression: { 'attachments.kind': { $exists: true } } },
+);

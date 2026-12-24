@@ -4,7 +4,6 @@ import React, { useState } from 'react';
 import { useChat } from '@/hooks/use-chat';
 import { ConversationSidebar } from '@/components/conversation/ConversationSidebar';
 import { ChatWindow } from '@/components/chat/ChatWindow';
-import { GroupInfoPanel } from '@/components/conversation/GroupInfoPanel';
 import type { CallMedia, CallPeerInfo } from '@/types/call';
 
 interface ChatTabProps {
@@ -22,7 +21,7 @@ interface ChatTabProps {
   callBusy: boolean;
 }
 
-// The chat tab: conversation list, the open conversation and its group info panel
+// The chat tab: conversation list and the open conversation (with its info panel)
 export const ChatTab: React.FC<ChatTabProps> = ({
   chat,
   isMobile,
@@ -34,18 +33,13 @@ export const ChatTab: React.FC<ChatTabProps> = ({
   onStartCall,
   callBusy,
 }) => {
-  // Group info panel: open for one conversation id, so it hides by itself when that
-  // conversation is no longer the open one (switched, left, removed, deleted)
-  const [groupInfoFor, setGroupInfoFor] = useState<string | null>(null);
-  const groupInfoConversation =
-    chat.activeConversation?.type === 'group' && chat.activeConversation._id === groupInfoFor
-      ? chat.activeConversation
-      : null;
   // Calls: only in a direct conversation, with its other member
   const callTarget =
     chat.activeConversation?.type === 'direct' && chat.conversationPartner
       ? { conversationId: chat.activeConversation._id, partner: chat.conversationPartner }
       : null;
+  // Group changes go to the open group (the info panel of the chat window)
+  const groupId = chat.activeConversation?.type === 'group' ? chat.activeConversation._id : null;
   const [muteError, setMuteError] = useState<{ conversationId: string; message: string } | null>(null);
 
   // Runs a group change; a failure becomes an Error with the server's message, shown by the panel
@@ -161,7 +155,21 @@ export const ChatTab: React.FC<ChatTabProps> = ({
               throw new Error(apiErr?.response?.data?.message || 'Không thể thả cảm xúc');
             })
           }
-          onOpenGroupInfo={() => setGroupInfoFor(chat.activeConversationId)}
+          groupActions={
+            groupId
+              ? {
+                  onRename: (name) => runGroupAction(() => chat.renameGroup(groupId, name)),
+                  onAddMembers: (userIds) => runGroupAction(() => chat.addMembers(groupId, userIds)),
+                  onRemoveMember: (userId) => runGroupAction(() => chat.removeMember(groupId, userId)),
+                  onTransferOwner: (userId) => runGroupAction(() => chat.transferOwner(groupId, userId)),
+                  onLeave: () =>
+                    runGroupAction(async () => {
+                      await chat.leaveGroup(groupId);
+                      if (isMobile) setMobileViewChat(false);
+                    }),
+                }
+              : undefined
+          }
           onlineIds={chat.presence.onlineIds}
           typingUserIds={
             chat.activeConversationId
@@ -222,34 +230,6 @@ export const ChatTab: React.FC<ChatTabProps> = ({
           lastSeenById={chat.presence.lastSeenById}
         />
       </div>
-
-      {groupInfoConversation && (
-        <GroupInfoPanel
-          conversation={groupInfoConversation}
-          currentUserId={chat.currentUser?._id || ''}
-          onlineIds={chat.presence.onlineIds}
-          onClose={() => setGroupInfoFor(null)}
-          onRename={(name) =>
-            runGroupAction(() => chat.renameGroup(groupInfoConversation._id, name))
-          }
-          onAddMembers={(userIds) =>
-            runGroupAction(() => chat.addMembers(groupInfoConversation._id, userIds))
-          }
-          onRemoveMember={(userId) =>
-            runGroupAction(() => chat.removeMember(groupInfoConversation._id, userId))
-          }
-          onTransferOwner={(userId) =>
-            runGroupAction(() => chat.transferOwner(groupInfoConversation._id, userId))
-          }
-          onLeave={() =>
-            runGroupAction(async () => {
-              await chat.leaveGroup(groupInfoConversation._id);
-              setGroupInfoFor(null);
-              if (isMobile) setMobileViewChat(false);
-            })
-          }
-        />
-      )}
     </div>
   );
 };
