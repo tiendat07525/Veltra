@@ -90,6 +90,16 @@ describe('GoogleIdTokenService', () => {
     expect(fetchMock).toHaveBeenCalledWith(GOOGLE_CERTS_URL, expect.anything());
   });
 
+  it('keeps the Workspace domain (hd), lowercased; absent for consumer accounts', async () => {
+    await expect(
+      service.verify(
+        sign(claims({ email: 'a@school.edu.vn', hd: 'School.edu.vn' })),
+      ),
+    ).resolves.toMatchObject({ email: 'a@school.edu.vn', hd: 'school.edu.vn' });
+    const consumer = await service.verify(sign(claims()));
+    expect(consumer).not.toHaveProperty('hd');
+  });
+
   it('accepts the issuer without https and the string "true" for email_verified', async () => {
     await expect(
       service.verify(

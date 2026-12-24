@@ -210,7 +210,7 @@ describe('AuthView: Google', () => {
     expect(screen.queryByTestId('google-button')).toBeNull();
   });
 
-  it('a linked account signs in', async () => {
+  it('a linked account, or an existing verified email the server links, signs in', async () => {
     vi.stubEnv('NEXT_PUBLIC_GOOGLE_CLIENT_ID', 'client-1');
     auth.loginWithGoogle.mockResolvedValue({ message: 'ok', accessToken: 't' });
     const onLoginSuccess = vi.fn();
@@ -253,13 +253,17 @@ describe('AuthView: Google', () => {
     expect(onLoginSuccess).toHaveBeenCalled();
   });
 
-  it('an email that already has an account: the server message is shown', async () => {
+  it('an existing email the server will not link (unverified, not Gmail…): the 409 message is shown, no sign-in', async () => {
     vi.stubEnv('NEXT_PUBLIC_GOOGLE_CLIENT_ID', 'client-1');
-    auth.loginWithGoogle.mockRejectedValue(apiError(409, 'Email này đã có tài khoản Veltra.'));
-    render(<AuthView onLoginSuccess={vi.fn()} />);
+    const message = 'Email này đã có tài khoản Veltra nhưng chưa được xác thực.';
+    auth.loginWithGoogle.mockRejectedValue(apiError(409, message));
+    const onLoginSuccess = vi.fn();
+    render(<AuthView onLoginSuccess={onLoginSuccess} />);
     await waitFor(() => expect(gis.renderButton).toHaveBeenCalled());
     await act(async () => googleCallback()({ credential: 'id-token' }));
-    expect(screen.getByRole('alert').textContent).toContain('Email này đã có tài khoản Veltra.');
+    expect(screen.getByRole('alert').textContent).toContain(message);
+    expect(onLoginSuccess).not.toHaveBeenCalled();
+    expect(screen.queryByLabelText('Tên đăng nhập')).toBeTruthy();
   });
 
   it('2FA on: Google sign-in goes to the code step', async () => {

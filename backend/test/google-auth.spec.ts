@@ -10,7 +10,9 @@ import { validate } from 'class-validator';
 import { AuthService } from '../src/auth/auth.service';
 import {
   GOOGLE_ACCOUNT_TAKEN,
+  GOOGLE_EMAIL_LINKED_ELSEWHERE,
   GOOGLE_EMAIL_TAKEN,
+  GOOGLE_EMAIL_UNVERIFIED_ACCOUNT,
   GOOGLE_SIGNUP_TTL_SECONDS,
   GoogleAuthService,
 } from '../src/auth/google/google-auth.service';
@@ -87,14 +89,155 @@ describe('GoogleAuthService', () => {
       expect(result).toMatchObject({ accessToken: 'access' });
     });
 
-    it('an email that already has an account is never merged → 409, nothing stored', async () => {
-      addUser({ email: 'alice@gmail.com', password: passwordHash });
-      await expect(service.login('cred')).rejects.toThrow(
-        new ConflictException(GOOGLE_EMAIL_TAKEN),
+    describe('an email that already has an account', () => {
+      const VERIFIED = new Date('2026-12-01T00:00:00Z');
+      const expectNothingLinked = () => {
+        expect(finishLogin).not.toHaveBeenCalled();
+        expect(store.values.size).toBe(0);
+        expect(model.docs[0].googleId).toBeUndefined();
+        expect(realtime.emitToUser).not.toHaveBeenCalled();
+      };
+
+      it('verified + Gmail → linked, then signs in through finishLogin (2FA applies there)', async () => {
+        const _id = addUser({
+          email: 'alice@gmail.com',
+          password: passwordHash,
+          emailVerifiedAt: VERIFIED,
+          phone: '0901',
+        });
+        const result = await service.login('cred', 'ua', '1.2.3.4');
+        expect(model.get(_id)?.googleId).toBe('g-1');
+        expect(model.get(_id)?.password).toBe(passwordHash);
+        expect(finishLogin).toHaveBeenCalledWith(
+          {
+            _id,
+            username: 'bob',
+            email: 'alice@gmail.com',
+            phone: '0901',
+          },
+          'ua',
+          '1.2.3.4',
+        );
+        expect(result).toMatchObject({ accessToken: 'access' });
+        expect(store.values.size).toBe(0);
+        // The user's own tabs re-read googleLinked
+        expect(realtime.emitToUser).toHaveBeenCalledWith(
+          String(_id),
+          'user:updated',
+          expect.anything(),
+        );
+      });
+
+      it('the next sign-in finds the link by googleId', async () => {
+        const _id = addUser({
+          email: 'alice@gmail.com',
+          emailVerifiedAt: VERIFIED,
+        });
+        await service.login('cred');
+        identity = { ...GOOGLE, email: 'renamed@gmail.com' };
+        await service.login('cred');
+        expect(finishLogin).toHaveBeenLastCalledWith(
+          expect.objectContaining({ _id }),
+          undefined,
+          undefined,
+        );
+      });
+
+      it.each([
+        ['googlemail.com', 'alice@googlemail.com', undefined],
+        ['a Workspace domain (hd)', 'alice@school.edu.vn', 'school.edu.vn'],
+      ])('%s is also authoritative', async (_label, email, hd) => {
+        identity = { ...GOOGLE, email, hd };
+        const _id = addUser({ email, emailVerifiedAt: VERIFIED });
+        await service.login('cred');
+        expect(model.get(_id)?.googleId).toBe('g-1');
+        expect(finishLogin).toHaveBeenCalled();
+      });
+
+      it.each([
+        ['an outside address without hd', 'alice@yahoo.com', undefined],
+        ['hd of another domain', 'alice@yahoo.com', 'school.edu.vn'],
+      ])(
+        'Google is not the authority (%s) → 409, link in the settings',
+        async (_label, email, hd) => {
+          identity = { ...GOOGLE, email, hd };
+          addUser({ email, emailVerifiedAt: VERIFIED });
+          await expect(service.login('cred')).rejects.toThrow(
+            new ConflictException(GOOGLE_EMAIL_TAKEN),
+          );
+          expectNothingLinked();
+        },
       );
-      expect(finishLogin).not.toHaveBeenCalled();
-      expect(store.values.size).toBe(0);
-      expect(model.docs[0].googleId).toBeUndefined();
+
+      it('the Veltra account has not verified the email (possible pre-hijack) → 409', async () => {
+        addUser({ email: 'alice@gmail.com', password: passwordHash });
+        await expect(service.login('cred')).rejects.toThrow(
+          new ConflictException(GOOGLE_EMAIL_UNVERIFIED_ACCOUNT),
+        );
+        expectNothingLinked();
+        expect(model.docs[0].password).toBe(passwordHash);
+      });
+
+      it('already linked to another Google account → 409, the link is kept', async () => {
+        addUser({
+          email: 'alice@gmail.com',
+          emailVerifiedAt: VERIFIED,
+          googleId: 'g-other',
+        });
+        await expect(service.login('cred')).rejects.toThrow(
+          new ConflictException(GOOGLE_EMAIL_LINKED_ELSEWHERE),
+        );
+        expect(model.docs[0].googleId).toBe('g-other');
+        expect(finishLogin).not.toHaveBeenCalled();
+      });
+
+      it('another Google account linked meanwhile → 409', async () => {
+        const _id = addUser({
+          email: 'alice@gmail.com',
+          emailVerifiedAt: VERIFIED,
+        });
+        const updateOne = model.updateOne.bind(model);
+        jest.spyOn(model, 'updateOne').mockImplementationOnce((f, u) => {
+          model.get(_id)!.googleId = 'g-other';
+          return updateOne(f, u);
+        });
+        await expect(service.login('cred')).rejects.toThrow(
+          new ConflictException(GOOGLE_EMAIL_LINKED_ELSEWHERE),
+        );
+        expect(model.get(_id)?.googleId).toBe('g-other');
+        expect(finishLogin).not.toHaveBeenCalled();
+      });
+
+      it('a concurrent sign-in with the same Google account linked it first → signs in', async () => {
+        const _id = addUser({
+          email: 'alice@gmail.com',
+          emailVerifiedAt: VERIFIED,
+        });
+        const updateOne = model.updateOne.bind(model);
+        jest.spyOn(model, 'updateOne').mockImplementationOnce((f, u) => {
+          model.get(_id)!.googleId = 'g-1';
+          return updateOne(f, u);
+        });
+        await service.login('cred');
+        expect(finishLogin).toHaveBeenCalledWith(
+          expect.objectContaining({ _id }),
+          undefined,
+          undefined,
+        );
+      });
+
+      it('the Google account linked to another Veltra account meanwhile (duplicate key) → 409', async () => {
+        addUser({ email: 'alice@gmail.com', emailVerifiedAt: VERIFIED });
+        jest
+          .spyOn(model, 'updateOne')
+          .mockRejectedValueOnce(
+            Object.assign(new Error('E11000'), { code: 11000 }),
+          );
+        await expect(service.login('cred')).rejects.toThrow(
+          new ConflictException(GOOGLE_ACCOUNT_TAKEN),
+        );
+        expect(finishLogin).not.toHaveBeenCalled();
+      });
     });
 
     it('a new email → asks for a username; the token is kept hashed for 10 minutes', async () => {
