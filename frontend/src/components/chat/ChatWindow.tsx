@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useCallback, useMemo, useRef, useState } from 'react';
 import { ArrowLeft, MessageSquare } from 'lucide-react';
 import { Conversation, ConversationParticipant } from '@/types/conversation';
 import { Message, ReactionEmoji } from '@/types/message';
@@ -13,6 +13,12 @@ import { ChatInput } from './ChatInput';
 import { OfflineNotice } from './OfflineNotice';
 import { InlineError } from '@/components/ui/InlineError';
 import type { CallMedia } from '@/types/call';
+import { ConversationInfoPanel } from '@/components/conversation/ConversationInfoPanel';
+import type { GroupActions } from '@/components/conversation/GroupInfoPanel';
+import { useMediaQuery } from '@/hooks/use-media-query';
+
+// Wide enough to show the info panel next to the chat (list + chat + panel)
+const DOCK_QUERY = '(min-width: 1280px)';
 
 interface ChatWindowProps {
   conversation: Conversation | null;
@@ -37,8 +43,8 @@ interface ChatWindowProps {
   onRevokeMessage?: (id: string) => Promise<void>;
   // Set (emoji) / remove (null) my reaction; rejects with an Error shown under the message
   onReactMessage?: (id: string, emoji: ReactionEmoji | null) => Promise<void>;
-  // Groups only: opens the group info panel
-  onOpenGroupInfo?: () => void;
+  // Groups only: rename, add / remove members, transfer ownership, leave (info panel)
+  groupActions?: GroupActions;
   // Presence / typing (usePresence)
   onlineIds?: Set<string>;
   typingUserIds?: string[];
@@ -80,7 +86,7 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   onRefreshMessages,
   onRevokeMessage,
   onReactMessage,
-  onOpenGroupInfo,
+  groupActions,
   onlineIds,
   typingUserIds,
   onTyping,
@@ -109,6 +115,43 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   const [searchFor, setSearchFor] = useState<string | null>(null);
   const searchOpen = !!conversation && searchFor === conversation._id;
   const listRef = useRef<MessageListHandle>(null);
+  // Info panel: docked next to the chat on wide screens (open at start, kept while the page lives;
+  // not stored: theme is the only localStorage use), otherwise a sheet over it for one conversation
+  const docked = useMediaQuery(DOCK_QUERY);
+  const [dockOpen, setDockOpen] = useState(true);
+  const [sheetFor, setSheetFor] = useState<string | null>(null);
+  // A sheet left open when the window became wide does not come back when it narrows again
+  if (docked && sheetFor !== null) setSheetFor(null);
+  const infoOpen = !!conversation && (docked ? dockOpen : sheetFor === conversation._id);
+  // Raised by "Thêm thành viên": the panel opens at the friend picker (this conversation only)
+  const [addRequest, setAddRequest] = useState<{ conversationId: string; n: number } | null>(null);
+  const requestAdd = (conversationId: string) =>
+    setAddRequest((prev) => ({
+      conversationId,
+      n: prev?.conversationId === conversationId ? prev.n + 1 : 1,
+    }));
+  const closeInfo = useCallback(() => {
+    // The next opening starts without the friend picker
+    setAddRequest(null);
+    if (docked) {
+      setDockOpen(false);
+    } else {
+      setSheetFor(null);
+    }
+  }, [docked]);
+  const openInfo = (conversationId: string) => {
+    if (docked) {
+      setDockOpen(true);
+    } else {
+      setSheetFor(conversationId);
+    }
+  };
+  // A sheet covers the chat: close it before showing something there
+  const closeSheet = () => {
+    if (docked) return;
+    setAddRequest(null);
+    setSheetFor(null);
+  };
   const pins = conversation?.pins;
   const pinnedIds = useMemo(() => new Set((pins ?? []).map((p) => p.messageId)), [pins]);
 
@@ -149,99 +192,144 @@ export const ChatWindow: React.FC<ChatWindowProps> = ({
   }
 
   return (
-    <div className="flex-1 h-full flex flex-col min-w-0 bg-surface">
-      <ChatHeader
-        conversation={conversation}
-        conversationName={conversationName}
-        partner={partner}
-        currentUserId={currentUserId}
-        onlineIds={onlineIds}
-        onBackMobile={onBackMobile}
-        onOpenGroupInfo={onOpenGroupInfo}
-        isMuted={isMuted}
-        onToggleMute={onToggleMute}
-        onStartCall={onStartCall}
-        callDisabled={callBusy}
-        lastSeenById={lastSeenById}
-        onToggleSearch={() => setSearchFor(searchOpen ? null : conversation._id)}
-        searchOpen={searchOpen}
-      />
-      <InlineError message={muteError} onDismiss={onDismissMuteError} className="mx-4 mt-2 shrink-0" />
-      {searchOpen && (
-        <MessageSearch
-          key={conversation._id}
-          conversationId={conversation._id}
+    <div className="flex-1 h-full flex min-w-0">
+      <div className="flex-1 h-full flex flex-col min-w-0 bg-surface">
+        <ChatHeader
+          conversation={conversation}
+          conversationName={conversationName}
+          partner={partner}
+          currentUserId={currentUserId}
+          onlineIds={onlineIds}
+          onBackMobile={onBackMobile}
+          onToggleInfo={() => (infoOpen ? closeInfo() : openInfo(conversation._id))}
+          infoOpen={infoOpen}
+          onAddMembers={
+            groupActions && conversation.group?.createdBy === currentUserId
+              ? () => {
+                  openInfo(conversation._id);
+                  requestAdd(conversation._id);
+                }
+              : undefined
+          }
+          onStartCall={onStartCall}
+          callDisabled={callBusy}
+          lastSeenById={lastSeenById}
+          onToggleSearch={() => setSearchFor(searchOpen ? null : conversation._id)}
+          searchOpen={searchOpen}
+        />
+        <InlineError message={muteError} onDismiss={onDismissMuteError} className="mx-4 mt-2 shrink-0" />
+        {searchOpen && (
+          <MessageSearch
+            key={conversation._id}
+            conversationId={conversation._id}
+            nameOf={nameOf}
+            onJump={(messageId, seq) => {
+              setSearchFor(null);
+              listRef.current?.jumpTo(messageId, seq, 'Không tìm thấy tin nhắn');
+            }}
+            onClose={() => setSearchFor(null)}
+          />
+        )}
+        {!!pins?.length && onUnpinMessage && (
+          <PinBar
+            pins={pins}
+            nameOf={nameOf}
+            onJump={(pin) => listRef.current?.jumpTo(pin.messageId, pin.seq, 'Không tìm thấy tin nhắn')}
+            onUnpin={onUnpinMessage}
+          />
+        )}
+
+        <MessageList
+          conversation={conversation}
+          messages={messages}
+          currentUserId={currentUserId}
+          loadingMessages={loadingMessages}
+          messagesError={messagesError}
+          onRefreshMessages={onRefreshMessages}
+          hasMoreMessages={hasMoreMessages}
+          loadingMore={loadingMore}
+          onLoadMore={onLoadMore}
+          onRevokeMessage={onRevokeMessage}
+          onReactMessage={onReactMessage}
+          onRetryMessage={onRetryMessage}
+          onDiscardMessage={onDiscardMessage}
+          onOpenImage={(url, name) => setViewer({ url, name })}
+          onCallAgain={callBusy ? undefined : onStartCall}
+          onReplyMessage={(message) => setCompose({ conversationId: conversation._id, mode: 'reply', message })}
+          onEditMessage={
+            onEditMessage
+              ? (message) => setCompose({ conversationId: conversation._id, mode: 'edit', message })
+              : undefined
+          }
+          pinnedIds={pinnedIds}
+          onTogglePin={
+            onPinMessage && onUnpinMessage
+              ? (message, pinned) => (pinned ? onUnpinMessage(message._id) : onPinMessage(message._id))
+              : undefined
+          }
+          handleRef={listRef}
+        />
+
+        <OfflineNotice />
+
+        <ChatInput
+          conversation={conversation}
+          conversationName={conversationName}
+          onSendMessage={onSendMessage}
+          typingUserIds={typingUserIds}
+          onTyping={onTyping}
+          onStopTyping={onStopTyping}
+          enterToSend={enterToSend}
+          replyTo={composing?.mode === 'reply' ? composing.message : null}
+          editing={composing?.mode === 'edit' ? composing.message : null}
+          onCancelCompose={() => setCompose(null)}
+          onSaveEdit={onEditMessage}
           nameOf={nameOf}
-          onJump={(messageId, seq) => {
-            setSearchFor(null);
+        />
+
+        <ImageViewerModal
+          isOpen={!!viewer}
+          imageUrl={viewer?.url ?? null}
+          caption={viewer?.name}
+          onClose={() => setViewer(null)}
+        />
+      </div>
+
+      {infoOpen && (
+        <ConversationInfoPanel
+          key={conversation._id}
+          conversation={conversation}
+          conversationName={conversationName}
+          partner={partner}
+          currentUserId={currentUserId}
+          onlineIds={onlineIds}
+          lastSeenById={lastSeenById}
+          layout={docked ? 'docked' : 'overlay'}
+          onClose={closeInfo}
+          isMuted={isMuted}
+          onToggleMute={onToggleMute}
+          onOpenSearch={() => {
+            closeSheet();
+            setSearchFor(conversation._id);
+          }}
+          onStartVideoCall={onStartCall ? () => onStartCall('video') : undefined}
+          callDisabled={callBusy}
+          nameOf={nameOf}
+          onJumpToPin={(pin) => {
+            closeSheet();
+            listRef.current?.jumpTo(pin.messageId, pin.seq, 'Không tìm thấy tin nhắn');
+          }}
+          onUnpin={onUnpinMessage}
+          groupActions={conversation.type === 'group' ? groupActions : undefined}
+          addRequest={addRequest?.conversationId === conversation._id ? addRequest.n : 0}
+          onRequestAdd={() => requestAdd(conversation._id)}
+          onOpenImage={(url, name) => setViewer({ url, name })}
+          onJumpToMessage={(messageId, seq) => {
+            closeSheet();
             listRef.current?.jumpTo(messageId, seq, 'Không tìm thấy tin nhắn');
           }}
-          onClose={() => setSearchFor(null)}
         />
       )}
-      {!!pins?.length && onUnpinMessage && (
-        <PinBar
-          pins={pins}
-          nameOf={nameOf}
-          onJump={(pin) => listRef.current?.jumpTo(pin.messageId, pin.seq, 'Không tìm thấy tin nhắn')}
-          onUnpin={onUnpinMessage}
-        />
-      )}
-
-      <MessageList
-        conversation={conversation}
-        messages={messages}
-        currentUserId={currentUserId}
-        loadingMessages={loadingMessages}
-        messagesError={messagesError}
-        onRefreshMessages={onRefreshMessages}
-        hasMoreMessages={hasMoreMessages}
-        loadingMore={loadingMore}
-        onLoadMore={onLoadMore}
-        onRevokeMessage={onRevokeMessage}
-        onReactMessage={onReactMessage}
-        onRetryMessage={onRetryMessage}
-        onDiscardMessage={onDiscardMessage}
-        onOpenImage={(url, name) => setViewer({ url, name })}
-        onCallAgain={callBusy ? undefined : onStartCall}
-        onReplyMessage={(message) => setCompose({ conversationId: conversation._id, mode: 'reply', message })}
-        onEditMessage={
-          onEditMessage
-            ? (message) => setCompose({ conversationId: conversation._id, mode: 'edit', message })
-            : undefined
-        }
-        pinnedIds={pinnedIds}
-        onTogglePin={
-          onPinMessage && onUnpinMessage
-            ? (message, pinned) => (pinned ? onUnpinMessage(message._id) : onPinMessage(message._id))
-            : undefined
-        }
-        handleRef={listRef}
-      />
-
-      <OfflineNotice />
-
-      <ChatInput
-        conversation={conversation}
-        conversationName={conversationName}
-        onSendMessage={onSendMessage}
-        typingUserIds={typingUserIds}
-        onTyping={onTyping}
-        onStopTyping={onStopTyping}
-        enterToSend={enterToSend}
-        replyTo={composing?.mode === 'reply' ? composing.message : null}
-        editing={composing?.mode === 'edit' ? composing.message : null}
-        onCancelCompose={() => setCompose(null)}
-        onSaveEdit={onEditMessage}
-        nameOf={nameOf}
-      />
-
-      <ImageViewerModal
-        isOpen={!!viewer}
-        imageUrl={viewer?.url ?? null}
-        caption={viewer?.name}
-        onClose={() => setViewer(null)}
-      />
     </div>
   );
 };

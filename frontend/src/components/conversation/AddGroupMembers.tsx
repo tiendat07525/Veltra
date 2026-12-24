@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Loader2, UserPlus } from 'lucide-react';
 import { ConversationParticipant } from '@/types/conversation';
 import { UserBasicInfo } from '@/types/user';
@@ -17,11 +17,13 @@ interface AddGroupMembersProps {
   // Resolves when the request finished (it reports its own success / error and never throws)
   // Resolves true when added; on failure the panel shows the error and the selection stays
   onAdd: (userIds: string[]) => Promise<boolean>;
+  // Mounted open ("Thêm thành viên" in the header / quick actions)
+  startOpen?: boolean;
 }
 
 // Owner only: "Thêm thành viên" button, then a picker of friends not in the group yet
-export const AddGroupMembers: React.FC<AddGroupMembersProps> = ({ members, busy, onAdd }) => {
-  const [adding, setAdding] = useState(false);
+export const AddGroupMembers: React.FC<AddGroupMembersProps> = ({ members, busy, onAdd, startOpen = false }) => {
+  const [adding, setAdding] = useState(startOpen);
   // Loaded the first time the picker opens, kept while the panel is open
   const [friends, setFriends] = useState<UserBasicInfo[] | null>(null);
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
@@ -40,6 +42,19 @@ export const AddGroupMembers: React.FC<AddGroupMembersProps> = ({ members, busy,
         .catch(() => setFriends([]));
     }
   };
+
+  // Mounted open: the friends are read right away
+  useEffect(() => {
+    if (!startOpen) return;
+    let live = true;
+    friendService
+      .getFriends()
+      .then((list) => live && setFriends(list))
+      .catch(() => live && setFriends([]));
+    return () => {
+      live = false;
+    };
+  }, [startOpen]);
 
   const toggleSelected = (id: string) =>
     setSelectedIds((prev) =>

@@ -1,5 +1,5 @@
 import api from './api';
-import { Conversation } from '@/types/conversation';
+import { AttachmentGroup, Conversation, ConversationFile } from '@/types/conversation';
 
 // One result of searchMessages: enough to show it and jump to it
 export interface MessageSearchHit {
@@ -74,6 +74,19 @@ export const conversationService = {
     const params: Record<string, string> = { q };
     if (beforeSeq !== undefined) params.beforeSeq = String(beforeSeq);
     const res = await api.get(`/conversation/${conversationId}/messages/search`, { params });
+    return res.data;
+  },
+
+  // Files of this conversation for the info panel, newest message first, 30 messages a page;
+  // the next page: beforeSeq = oldestSeq (absent when nothing was found)
+  async listAttachments(
+    conversationId: string,
+    kind: AttachmentGroup,
+    beforeSeq?: number
+  ): Promise<{ items: ConversationFile[]; hasMore: boolean; oldestSeq?: number }> {
+    const params: Record<string, string> = { kind };
+    if (beforeSeq !== undefined) params.beforeSeq = String(beforeSeq);
+    const res = await api.get(`/conversation/${conversationId}/attachments`, { params });
     return res.data;
   },
 

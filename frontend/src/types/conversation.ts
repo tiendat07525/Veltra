@@ -1,4 +1,5 @@
 import { UserBasicInfo } from './user';
+import type { MessageAttachment } from './message';
 
 export type ConversationType = 'direct' | 'group';
 
@@ -63,4 +64,16 @@ export interface Conversation {
   pins?: PinnedMessage[];
   createdAt?: string;
   updatedAt?: string;
+}
+
+// Info panel file lists: media = images and videos, file = documents and audio
+export type AttachmentGroup = 'media' | 'file';
+
+// One file of a message (GET /conversation/:id/attachments), newest message first
+export interface ConversationFile {
+  messageId: string;
+  seq: number;
+  senderId: string;
+  createdAt: string;
+  attachment: MessageAttachment;
 }

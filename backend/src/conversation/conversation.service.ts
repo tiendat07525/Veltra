@@ -36,11 +36,22 @@ import {
   formatLeanConversation,
 } from './conversation.format';
 import { accentInsensitiveRegex } from '../common/accent-insensitive';
+import type { AttachmentKind } from '../messages/schemas/message.schema';
+import type { AttachmentGroup } from './dto/list-attachments.dto';
 
 // Message search (searchMessages): results per page, longest query, time limit of one query
 export const SEARCH_PAGE_SIZE = 20;
 export const SEARCH_MAX_LENGTH = 100;
 const SEARCH_MAX_TIME_MS = 3000;
+
+// Files of a conversation (listAttachments): messages per page, and the kinds of each group
+export const ATTACHMENTS_PAGE_SIZE = 30;
+export const ATTACHMENT_GROUP_KINDS: Record<AttachmentGroup, AttachmentKind[]> =
+  {
+    media: ['image', 'video'],
+    file: ['file', 'audio'],
+  };
+const ATTACHMENTS_MAX_TIME_MS = 3000;
 
 /**
  * Conversations as a whole: create (direct / group), list, history, seen, delete.
@@ -419,6 +430,80 @@ export class ConversationService {
       createdAt: msg.createdAt,
     }));
     return { messages, hasMore };
+  }
+
+  /**
+   * Files of one conversation (members only) for the info panel: `media` = images and videos,
+   * `file` = documents and audio. Newest message first, ATTACHMENTS_PAGE_SIZE messages per page;
+   * the next page uses beforeSeq = the smallest seq returned. Revoked messages have no files
+   * (they are removed by the revoke), so they never show. Uses the partial index
+   * `{ conversationId, attachments.kind, seq }` (messages without files are not in it).
+   */
+  async listAttachments(
+    conversationId: string,
+    userId: string,
+    group: AttachmentGroup,
+    beforeSeq?: number,
+  ) {
+    if (!Types.ObjectId.isValid(conversationId)) {
+      throw new BadRequestException('Conversation ID không hợp lệ');
+    }
+    if (!Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('User ID không hợp lệ');
+    }
+    const kinds = ATTACHMENT_GROUP_KINDS[group];
+    if (!kinds) {
+      throw new BadRequestException('Loại tệp không hợp lệ');
+    }
+    if (
+      beforeSeq !== undefined &&
+      (!Number.isInteger(beforeSeq) || beforeSeq < 1)
+    ) {
+      throw new BadRequestException('beforeSeq không hợp lệ');
+    }
+
+    const conversation = await this.conversationModel.exists({
+      _id: new Types.ObjectId(conversationId),
+      'participants.userId': new Types.ObjectId(userId),
+    });
+    if (!conversation) {
+      throw new NotFoundException(
+        'Conversation không tồn tại hoặc bạn không có quyền truy cập',
+      );
+    }
+
+    const rows = await this.messageModel
+      .find({
+        conversationId: new Types.ObjectId(conversationId),
+        'attachments.kind': { $in: kinds },
+        ...(beforeSeq !== undefined ? { seq: { $lt: beforeSeq } } : {}),
+      })
+      .sort({ seq: -1 })
+      .limit(ATTACHMENTS_PAGE_SIZE + 1)
+      .select('_id seq senderId attachments createdAt')
+      .maxTimeMS(ATTACHMENTS_MAX_TIME_MS)
+      .lean();
+
+    const hasMore = rows.length > ATTACHMENTS_PAGE_SIZE;
+    const page = rows.slice(0, ATTACHMENTS_PAGE_SIZE);
+    // One item per file of the group, in message order (newest first), then file order
+    const items = page.flatMap((msg) =>
+      (msg.attachments ?? [])
+        .filter((a) => kinds.includes(a.kind))
+        .map((a) => ({
+          messageId: msg._id.toString(),
+          seq: msg.seq,
+          senderId: msg.senderId?.toString(),
+          createdAt: msg.createdAt,
+          attachment: toAttachmentPayload(a),
+        })),
+    );
+    return {
+      items,
+      hasMore,
+      // The next page: beforeSeq = this (absent when nothing was found)
+      ...(page.length ? { oldestSeq: page[page.length - 1].seq } : {}),
+    };
   }
 
   // Pin removed (unpin, revoke): see ConversationGroupService.dropPin

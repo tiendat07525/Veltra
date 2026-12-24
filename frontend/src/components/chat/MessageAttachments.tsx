@@ -13,7 +13,7 @@ interface MessageAttachmentsProps {
 // Only server-built Cloudinary URLs, or the sender's own local preview while uploading
 const isSafeUrl = (url: string) => url.startsWith('https://res.cloudinary.com/') || url.startsWith('blob:');
 
-const formatBytes = (bytes: number) => {
+export const formatBytes = (bytes: number) => {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(0)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;

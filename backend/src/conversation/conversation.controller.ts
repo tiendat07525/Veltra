@@ -22,6 +22,7 @@ import { ConversationGroupService } from './conversation-group.service';
 import { CreateConversationDto } from './dto/create-conversation.dto';
 import { UpdateConversationDto } from './dto/update-conversation.dto';
 import { AddParticipantDto, TransferOwnerDto } from './dto/add-participant.dto';
+import { ListAttachmentsDto } from './dto/list-attachments.dto';
 
 @Controller('conversation')
 @UseGuards(JwtAuthGuard)
@@ -73,6 +74,24 @@ export class ConversationController {
       userId,
       q,
       beforeSeq,
+    );
+  }
+
+  // Files of this conversation for the info panel (media / file), newest message first
+  @Get(':conversationId/attachments')
+  @Throttle({ default: { limit: 60, ttl: 60000 } })
+  async listAttachments(
+    @Param('conversationId') conversationId: string,
+    @Query() query: ListAttachmentsDto,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const userId = req.user._id.toString();
+
+    return this.conversationsService.listAttachments(
+      conversationId,
+      userId,
+      query.kind,
+      query.beforeSeq,
     );
   }
 
