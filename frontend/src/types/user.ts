@@ -32,6 +32,39 @@ export interface UserUpdatedEvent {
   user: UserBasicInfo;
 }
 
+// GET /users (search): each result with how many friends it shares with me
+export interface UserSearchResult extends User {
+  mutualFriendCount?: number;
+}
+
+export type ProfileRelation = 'self' | 'none' | 'outgoing' | 'incoming' | 'friend';
+
+/**
+ * GET /users/:id: what the server lets me see of that user (security.md). Name, @username,
+ * bio and counts for everyone; lastSeenAt for friends + co-members; friendsSince,
+ * mutualGroupCount and phone for friends (phone also for myself). Never the email.
+ */
+export interface ProfileCard {
+  _id: string;
+  username: string;
+  displayName?: string;
+  avatarUrl?: string;
+  bio?: string;
+  relation: ProfileRelation;
+  // outgoing / incoming: the pending request
+  requestId?: string;
+  requestMessage?: string;
+  requestedAt?: string;
+  friendCount: number;
+  mutualFriendCount: number;
+  // At most 3; the count covers all of them
+  mutualFriends: UserBasicInfo[];
+  lastSeenAt?: string | null;
+  friendsSince?: string;
+  mutualGroupCount?: number;
+  phone?: string;
+}
+
 export interface UserBasicInfo {
   _id: string;
   username?: string;

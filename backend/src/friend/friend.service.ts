@@ -14,6 +14,8 @@ import { Friend, FriendDocument } from './schema/friend.schema';
 import { User, UserDocument } from 'src/users/schemas/user.schema';
 import { NotificationService } from 'src/notification/notification.service';
 import { isDuplicateKeyError } from '../common/mongo-errors';
+import { RealtimeService } from 'src/realtime/realtime.service';
+import { FriendGraphService } from './friend-graph.service';
 
 import { SendFriendRequestDto } from './dto/send-friend-request.dto';
 
@@ -29,7 +31,27 @@ export class FriendService {
     private readonly notificationService: NotificationService,
     @InjectConnection()
     private readonly connection: Connection,
+    private readonly realtime: RealtimeService,
+    private readonly friendGraph: FriendGraphService,
   ) {}
+
+  /**
+   * `friend:changed` to both users after a stored change between them (request sent,
+   * accepted, declined, cancelled; friend removed): every tab re-reads its friend lists and
+   * an open profile card of the other user. Never fails the request.
+   */
+  private announce(a: Types.ObjectId, b: Types.ObjectId) {
+    try {
+      this.realtime.emitToUser(a.toString(), 'friend:changed', {
+        userId: b.toString(),
+      });
+      this.realtime.emitToUser(b.toString(), 'friend:changed', {
+        userId: a.toString(),
+      });
+    } catch {
+      // Clients also re-read on reconnect
+    }
+  }
 
   async sendFriendRequest(dto: SendFriendRequestDto, userId: string) {
     const { to, message } = dto;
@@ -101,6 +123,7 @@ export class FriendService {
       throw err;
     }
 
+    this.announce(currentUserId, receiverId);
     await this.notificationService.notify([receiverId], {
       type: 'friend_request',
       actorId: currentUserId,
@@ -156,6 +179,7 @@ export class FriendService {
       return true;
     });
 
+    this.announce(request.from, currentUserId);
     await Promise.all([
       becameFriends
         ? this.notificationService.notify([request.from], {
@@ -203,6 +227,7 @@ export class FriendService {
       throw new NotFoundException('Không tìm thấy lời mời kết bạn');
     }
 
+    this.announce(request.from, currentUserId);
     await this.notificationService.removeFriendRequestNotifications(
       currentUserId,
       request.from,
@@ -211,6 +236,47 @@ export class FriendService {
     return {
       status: true,
       message: 'Từ chối lời mời kết bạn thành công',
+    };
+  }
+
+  // The sender takes a pending request back ("Thu hồi"); the receiver's notification goes too
+  async cancelFriendRequest(requestId: string, userId: string) {
+    if (!requestId || !Types.ObjectId.isValid(requestId)) {
+      throw new BadRequestException('ID lời mời không hợp lệ');
+    }
+    if (!userId || !Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('ID người dùng không hợp lệ');
+    }
+
+    const currentUserId = new Types.ObjectId(userId);
+    const request = await this.friendRequestModel.findById(requestId);
+
+    if (!request) {
+      throw new NotFoundException('Không tìm thấy lời mời kết bạn');
+    }
+
+    if (!request.from.equals(currentUserId)) {
+      throw new ForbiddenException('Bạn không có quyền thu hồi lời mời này');
+    }
+
+    // Accepted or declined meanwhile: nothing left to take back
+    const deleted = await this.friendRequestModel.findOneAndDelete({
+      _id: request._id,
+      from: currentUserId,
+    });
+    if (!deleted) {
+      throw new NotFoundException('Không tìm thấy lời mời kết bạn');
+    }
+
+    this.announce(currentUserId, request.to);
+    await this.notificationService.removeFriendRequestNotifications(
+      request.to,
+      currentUserId,
+    );
+
+    return {
+      status: true,
+      message: 'Đã thu hồi lời mời kết bạn',
     };
   }
 
@@ -237,6 +303,8 @@ export class FriendService {
     } else {
       await this.friendModel.findByIdAndDelete(existingFriend._id);
     }
+
+    this.announce(currentUserId, friendUserId);
 
     return {
       status: true,
@@ -272,6 +340,9 @@ export class FriendService {
   }
 
   async getFriendRequests(userId: string) {
+    if (!userId || !Types.ObjectId.isValid(userId)) {
+      throw new BadRequestException('ID người dùng không hợp lệ');
+    }
     const currentUserId = new Types.ObjectId(userId);
 
     const populateFields = '_id username displayName avatarUrl';
@@ -286,11 +357,27 @@ export class FriendService {
         .lean(),
     ]);
 
+    // Drop requests whose counterpart user no longer exists
+    const sentLive = sent.filter((request) => request.to);
+    const receivedLive = received.filter((request) => request.from);
+    const counts = await this.friendGraph.mutualCounts(userId, [
+      ...sentLive.map((request) => request.to._id),
+      ...receivedLive.map((request) => request.from._id),
+    ]);
+    const withCount = <T extends object>(
+      request: T,
+      other: Types.ObjectId,
+    ) => ({
+      ...request,
+      mutualFriendCount: counts.get(other.toString()) ?? 0,
+    });
+
     return {
       success: true,
-      // Drop requests whose counterpart user no longer exists
-      sent: sent.filter((request) => request.to),
-      received: received.filter((request) => request.from),
+      sent: sentLive.map((request) => withCount(request, request.to._id)),
+      received: receivedLive.map((request) =>
+        withCount(request, request.from._id),
+      ),
     };
   }
 

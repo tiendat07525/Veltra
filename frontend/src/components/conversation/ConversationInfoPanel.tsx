@@ -8,6 +8,7 @@ import { InlineError } from '@/components/ui/InlineError';
 import { formatLastSeen, newestTime } from '@/lib/last-seen';
 import { useNow } from '@/hooks/use-now';
 import { useConversationFiles } from '@/hooks/use-conversation-files';
+import { useOpenProfile } from '@/components/profile/UserProfileContext';
 import type { AttachmentGroup, ConversationFile } from '@/types/conversation';
 import { GroupActions, GroupInfoPanel } from './GroupInfoPanel';
 import { InfoSection } from './InfoSection';
@@ -163,6 +164,7 @@ export const ConversationInfoPanel: React.FC<ConversationInfoPanelProps> = ({
   onJumpToMessage,
 }) => {
   const now = useNow();
+  const openProfile = useOpenProfile();
   const isGroup = conversation.type === 'group';
   const isOwner = isGroup && conversation.group?.createdBy === currentUserId;
   const title = isGroup ? 'Thông tin nhóm' : 'Thông tin hội thoại';
@@ -264,6 +266,15 @@ export const ConversationInfoPanel: React.FC<ConversationInfoPanelProps> = ({
         />
         <p className="text-base font-bold text-fg break-words">{conversationName}</p>
         {status && <p className="text-[11px] text-fg-muted">{status}</p>}
+        {partner && (
+          <button
+            type="button"
+            onClick={() => openProfile(partner._id)}
+            className="mt-1 min-h-8 px-3 rounded-xl bg-surface-2 hover:bg-line text-[11px] font-semibold text-fg"
+          >
+            Xem thông tin tài khoản
+          </button>
+        )}
       </section>
       {quickActions}
       {pinSection}

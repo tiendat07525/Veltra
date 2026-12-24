@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { User } from '@/types/user';
+import { UserSearchResult } from '@/types/user';
 import { userService } from '@/services/api/user.service';
 
 // Server maximum (QueryUsersDto)
@@ -13,7 +13,7 @@ const DEBOUNCE_MS = 400;
 export function useUserSearch(currentUserId: string | undefined) {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchError, setSearchError] = useState<string | null>(null);
-  const [users, setUsers] = useState<User[]>([]);
+  const [users, setUsers] = useState<UserSearchResult[]>([]);
   const [searchLoading, setSearchLoading] = useState(false);
   const searchTimeoutRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   // Latest query typed; a slower response to an older query must not overwrite newer results

@@ -19,6 +19,12 @@ export const friendService = {
     return res.data;
   },
 
+  // "Thu hồi": the sender takes a pending request back
+  async cancelFriendRequest(requestId: string): Promise<{ status: boolean; message: string }> {
+    const res = await api.post(`/friend/request/${requestId}/cancel`);
+    return res.data;
+  },
+
   async removeFriend(friendId: string): Promise<{ status: boolean; message: string }> {
     const res = await api.post(`/friend/remove/${friendId}`);
     return res.data;

@@ -27,6 +27,8 @@ import { NotificationItem } from '@/types/notification';
 import { useCall } from '@/hooks/use-call';
 import { useCallEmotion } from '@/hooks/use-call-emotion';
 import { CallScreen } from '@/components/call/CallScreen';
+import { UserProfileProvider } from '@/components/profile/UserProfileContext';
+import type { CallMedia } from '@/types/call';
 
 export function VeltraClientApp() {
   const router = useRouter();
@@ -84,27 +86,23 @@ export function VeltraClientApp() {
       throw new Error(apiErr?.response?.data?.message || 'Không thể thay đổi thông báo của cuộc trò chuyện');
     });
 
-  // Start / open a chat from the friend list; ContactsView shows a failure under the row
+  // The direct conversation with a user: the existing one, or a new one
+  const directConversationWith = async (contact: UserBasicInfo) => {
+    const existing = chat.allConversations.find(
+      (c) => c.type === 'direct' && c.participants.some((p) => p._id === contact._id)
+    );
+    if (existing) return existing._id;
+    const newConv = await chat.createNewConversation({
+      type: 'direct',
+      participants: [contact._id],
+    });
+    return newConv._id;
+  };
+
+  // Start / open a chat from the friend list or a profile card; they show a failure themselves
   const handleStartChatFromContact = async (contact: UserBasicInfo) => {
     try {
-      // Check if a direct conversation already exists with this user
-      const existing = chat.allConversations.find(
-        (c) =>
-          c.type === 'direct' &&
-          c.participants.some((p) => p._id === contact._id)
-      );
-
-      if (existing) {
-        chat.setActiveConversationId(existing._id);
-      } else {
-        // Create a new direct conversation
-        const newConv = await chat.createNewConversation({
-          type: 'direct',
-          participants: [contact._id],
-        });
-        chat.setActiveConversationId(newConv._id);
-      }
-
+      chat.setActiveConversationId(await directConversationWith(contact));
       router.push('/chat');
       if (isMobile) {
         setMobileViewChat(true);
@@ -113,6 +111,22 @@ export function VeltraClientApp() {
       const apiErr = err as { response?: { data?: { message?: string } } };
       throw new Error(apiErr?.response?.data?.message || 'Không thể mở cuộc trò chuyện');
     }
+  };
+
+  // "Gọi thoại" / "Gọi video" from the friend list or a profile card (friends only, server-checked)
+  const handleCallContact = async (contact: UserBasicInfo, media: CallMedia) => {
+    let conversationId: string;
+    try {
+      conversationId = await directConversationWith(contact);
+    } catch (err: unknown) {
+      const apiErr = err as { response?: { data?: { message?: string } } };
+      throw new Error(apiErr?.response?.data?.message || 'Không thể bắt đầu cuộc gọi');
+    }
+    void call.startCall(
+      conversationId,
+      { _id: contact._id, username: contact.username ?? '', displayName: contact.displayName, avatarUrl: contact.avatarUrl },
+      media
+    );
   };
 
   const openConversation = (conversationId: string) => {
@@ -204,6 +218,14 @@ export function VeltraClientApp() {
   }
 
   return (
+    <UserProfileProvider
+      onlineIds={chat.presence.onlineIds}
+      lastSeenById={chat.presence.lastSeenById}
+      onMessage={handleStartChatFromContact}
+      onCall={handleCallContact}
+      callBusy={call.busy}
+      onEditProfile={() => router.push('/profile')}
+    >
     <div className="flex flex-col h-full w-full bg-app text-fg overflow-hidden font-sans">
     <EmailVerifyBanner currentUser={chat.currentUser} />
     <div className="flex flex-col md:flex-row flex-1 min-h-0 w-full overflow-hidden select-none">
@@ -243,6 +265,8 @@ export function VeltraClientApp() {
             currentUserId={chat.currentUser?._id}
             initialTab={contactsTab}
             onStartChat={handleStartChatFromContact}
+            onCall={handleCallContact}
+            callBusy={call.busy}
             onlineIds={chat.presence.onlineIds}
             lastSeenById={chat.presence.lastSeenById}
           />
@@ -300,5 +324,6 @@ export function VeltraClientApp() {
       )}
     </div>
     </div>
+    </UserProfileProvider>
   );
 }

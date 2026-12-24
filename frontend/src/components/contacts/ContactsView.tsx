@@ -2,6 +2,7 @@
 
 import React, { useState, useCallback } from 'react';
 import { UserBasicInfo } from '@/types/user';
+import type { CallMedia } from '@/types/call';
 import { useFriends } from '@/hooks/use-friends';
 import { useUserSearch } from '@/hooks/use-user-search';
 import { ConfirmDialog } from '@/components/ui/ConfirmDialog';
@@ -17,8 +18,10 @@ interface ContactsViewProps {
   initialTab?: ContactsTab;
   // Rejects with an Error whose message is shown under the friend's row
   onStartChat: (user: UserBasicInfo) => Promise<void>;
-  onVoiceCall?: (user: UserBasicInfo) => void;
-  onVideoCall?: (user: UserBasicInfo) => void;
+  // Rejects with an Error shown under the friend's row
+  onCall?: (user: UserBasicInfo, media: CallMedia) => Promise<void>;
+  // A call is running (one call per user)
+  callBusy?: boolean;
   // Online friends (usePresence)
   onlineIds?: Set<string>;
   lastSeenById?: Record<string, string>;
@@ -28,6 +31,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
   currentUserId,
   initialTab,
   onStartChat,
+  onCall,
+  callBusy = false,
   onlineIds,
   lastSeenById,
 }) => {
@@ -70,6 +75,14 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
 
   const handleDeclineRequest = (requestId: string) =>
     runRowAction(requestId, () => friendsHook.declineFriendRequest(requestId), 'Không thể từ chối lời mời');
+
+  const handleCancelRequest = (requestId: string) =>
+    runRowAction(requestId, () => friendsHook.cancelFriendRequest(requestId), 'Không thể thu hồi lời mời');
+
+  const handleCall = onCall
+    ? (user: UserBasicInfo, media: CallMedia) =>
+        runRowAction(user._id, () => onCall(user, media), 'Không thể bắt đầu cuộc gọi')
+    : undefined;
 
   const handleStartChat = (user: UserBasicInfo) =>
     runRowAction(user._id, () => onStartChat(user), 'Không thể mở cuộc trò chuyện');
@@ -151,6 +164,8 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             onlineIds={onlineIds}
             lastSeenById={lastSeenById}
             onStartChat={handleStartChat}
+            onCall={handleCall}
+            callBusy={callBusy}
             onRemoveFriend={handleRemoveFriend}
             rowErrors={rowErrors}
             onDismissError={(id) => setRowError(id, null)}
@@ -165,6 +180,7 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
             actionLoading={!!friendsHook.actionLoading}
             onAcceptRequest={handleAcceptRequest}
             onDeclineRequest={handleDeclineRequest}
+            onCancelRequest={handleCancelRequest}
             rowErrors={rowErrors}
             onDismissError={(id) => setRowError(id, null)}
           />
@@ -174,9 +190,9 @@ export const ContactsView: React.FC<ContactsViewProps> = ({
       {/* Remove friend confirmation; a failure is shown inside it */}
       <ConfirmDialog
         open={!!removingFriendId}
-        title="Xóa bạn bè?"
+        title="Hủy kết bạn?"
         description={`${removingName} sẽ bị xóa khỏi danh sách bạn bè. Không thể hoàn tác.`}
-        confirmLabel="Xóa bạn"
+        confirmLabel="Hủy kết bạn"
         onConfirm={() => (removingFriendId ? friendsHook.removeFriend(removingFriendId) : Promise.resolve())}
         onClose={() => setRemovingFriendId(null)}
       />

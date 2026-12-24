@@ -44,6 +44,15 @@ export class FriendController {
     return this.friendService.declineFriendRequest(requestId, userId);
   }
 
+  @Post('request/:requestId/cancel')
+  async cancelFriendRequest(
+    @Param('requestId') requestId: string,
+    @Req() req: AuthenticatedRequest,
+  ) {
+    const userId = req.user.id;
+    return this.friendService.cancelFriendRequest(requestId, userId);
+  }
+
   @Post('remove/:friendId')
   async removeFriend(
     @Param('friendId') friendId: string,
