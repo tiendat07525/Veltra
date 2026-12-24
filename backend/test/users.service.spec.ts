@@ -244,7 +244,7 @@ describe('UsersService (Security & Password Hashing)', () => {
       expect(qb.skip).toHaveBeenCalledWith(0);
       expect(qb.limit).toHaveBeenCalledWith(20);
       expect(qb.select).toHaveBeenCalledWith(
-        '_id username displayName avatarUrl bio onlineStatus lastSeen',
+        '_id username displayName avatarUrl bio',
       );
       expect(result.page).toBe(1);
       expect(result.limit).toBe(20);
@@ -290,9 +290,9 @@ describe('UsersService (Security & Password Hashing)', () => {
       const selectArg = qb.select.mock.calls[0][0];
       expect(selectArg).not.toContain('password');
       expect(selectArg).not.toContain('refreshToken');
-      expect(selectArg).toBe(
-        '_id username displayName avatarUrl bio onlineStatus lastSeen',
-      );
+      // Search results are no presence audience (security.md)
+      expect(selectArg).not.toMatch(/onlineStatus|lastSeen|phone|email/);
+      expect(selectArg).toBe('_id username displayName avatarUrl bio');
     });
 
     it('should filter safely by search query without throwing on regex special characters', async () => {

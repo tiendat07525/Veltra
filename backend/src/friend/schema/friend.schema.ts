@@ -31,3 +31,6 @@ FriendSchema.pre('save', function () {
   }
 });
 FriendSchema.index({ user: 1, friend: 1 }, { unique: true });
+// Pairs are stored once (user < friend): reads of one user's friends need both sides
+// (friend counts, mutual friends, the friend list's $or)
+FriendSchema.index({ friend: 1 });

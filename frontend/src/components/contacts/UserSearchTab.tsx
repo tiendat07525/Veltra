@@ -3,10 +3,11 @@
 import React from 'react';
 import { Check, Clock, Loader2, Search, UserPlus, X } from 'lucide-react';
 import { UserAvatar } from '@/components/ui/UserAvatar';
-import { User } from '@/types/user';
+import { UserSearchResult } from '@/types/user';
 import { FriendshipStatus } from '@/types/friend';
 import { useUserSearch } from '@/hooks/use-user-search';
 import { InlineError } from '@/components/ui/InlineError';
+import { useOpenProfile } from '@/components/profile/UserProfileContext';
 
 interface UserSearchTabProps {
   search: ReturnType<typeof useUserSearch>;
@@ -38,9 +39,10 @@ export const UserSearchTab: React.FC<UserSearchTabProps> = ({
   onDismissError,
 }) => {
   const { searchQuery, searchResults, searchLoading, searchError, setSearchError, handleSearchChange } = search;
+  const openProfile = useOpenProfile();
 
   // Render friendship action button for search results
-  const renderFriendshipAction = (user: User) => {
+  const renderFriendshipAction = (user: UserSearchResult) => {
     if (!currentUserId) return null;
     const { status, requestId } = getFriendshipStatus(user._id, currentUserId);
 
@@ -91,7 +93,7 @@ export const UserSearchTab: React.FC<UserSearchTabProps> = ({
             className="flex items-center gap-1 min-h-9 px-2.5 rounded-lg bg-primary hover:bg-primary-hover text-on-primary text-[11px] font-semibold disabled:opacity-50 transition-colors"
           >
             {actionLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UserPlus className="w-3.5 h-3.5" />}
-            <span>Thêm bạn</span>
+            <span>Kết bạn</span>
           </button>
         );
     }
@@ -137,15 +139,23 @@ export const UserSearchTab: React.FC<UserSearchTabProps> = ({
                 <div
                   className="flex items-center justify-between gap-2 p-3 rounded-xl bg-surface border border-line hover:border-primary/40 transition-colors"
                 >
-                  <div className="flex items-center gap-3 min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => openProfile(user._id)}
+                    aria-label={`Xem thông tin ${user.displayName || user.username}`}
+                    className="flex-1 min-w-0 flex items-center gap-3 text-left rounded-lg"
+                  >
                     <UserAvatar src={user.avatarUrl} name={user.displayName || user.username} size="md" />
-                    <div className="min-w-0">
-                      <h3 className="font-semibold text-sm text-fg truncate">
+                    <span className="min-w-0">
+                      <span className="block font-semibold text-sm text-fg truncate">
                         {user.displayName || user.username}
-                      </h3>
-                      <p className="text-xs text-fg-muted truncate">@{user.username}</p>
-                    </div>
-                  </div>
+                      </span>
+                      <span className="block text-xs text-fg-muted truncate">
+                        @{user.username}
+                        {user.mutualFriendCount ? ` · ${user.mutualFriendCount} bạn chung` : ''}
+                      </span>
+                    </span>
+                  </button>
                   <div className="flex items-center gap-1.5 shrink-0">{renderFriendshipAction(user)}</div>
                 </div>
                 {errorKey && (

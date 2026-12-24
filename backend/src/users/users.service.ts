@@ -63,7 +63,8 @@ export class UsersService {
     const [users, total] = await Promise.all([
       this.userModel
         .find(filter)
-        .select('_id username displayName avatarUrl bio onlineStatus lastSeen')
+        // No presence fields: search results are not the user's presence audience
+        .select('_id username displayName avatarUrl bio')
         .sort({ createdAt: -1 })
         .skip(skip)
         .limit(limit)
@@ -119,6 +120,7 @@ export class UsersService {
     };
   }
 
+  // Name and avatar of one user (call records); no presence fields
   async findPublicProfile(id: string) {
     if (!Types.ObjectId.isValid(id)) {
       throw new BadRequestException('ID người dùng không hợp lệ');
@@ -126,7 +128,7 @@ export class UsersService {
 
     const user = await this.userModel
       .findById(id)
-      .select('_id username displayName avatarUrl bio onlineStatus lastSeen')
+      .select('_id username displayName avatarUrl bio')
       .lean();
     if (!user) {
       throw new NotFoundException(`User không tồn tại`);

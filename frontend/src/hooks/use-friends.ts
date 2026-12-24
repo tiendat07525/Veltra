@@ -2,7 +2,6 @@ import { useState, useEffect, useCallback } from 'react';
 import { friendService } from '@/services/api/friend.service';
 import { FriendRequest, FriendshipStatus } from '@/types/friend';
 import { UserBasicInfo, UserUpdatedEvent } from '@/types/user';
-import { NotificationNewEvent } from '@/types/notification';
 import { withUser } from '@/lib/user-info';
 import { socketService } from '@/services/socket/socket.service';
 
@@ -56,15 +55,10 @@ export function useFriends() {
     });
   }, [fetchAll]);
 
-  // Friend requests / friendships changed by the other user arrive as stored notifications:
-  // reload in the background (no loading state) so an open contacts view stays current
+  // friend:changed: a request or friendship of mine changed (the other user, or me in another
+  // tab or in a profile card): reload in the background (no loading state)
   useEffect(() => {
-    const handleNotification = (event: NotificationNewEvent) => {
-      const type = event?.notification?.type;
-      if (type === 'friend_request' || type === 'friend_accepted') {
-        void Promise.all([fetchFriends(), fetchFriendRequests()]);
-      }
-    };
+    const handleFriendChanged = () => void Promise.all([fetchFriends(), fetchFriendRequests()]);
     // A friend (or a requester I share a conversation with) changed name or avatar
     const handleUserUpdated = ({ user }: UserUpdatedEvent) => {
       const updateRequest = (r: FriendRequest): FriendRequest => ({
@@ -76,14 +70,14 @@ export function useFriends() {
       setSentRequests((prev) => prev.map(updateRequest));
       setReceivedRequests((prev) => prev.map(updateRequest));
     };
-    // Notifications missed while disconnected
+    // Changes missed while disconnected
     const handleConnect = () => void Promise.all([fetchFriends(), fetchFriendRequests()]);
 
-    socketService.on('notification:new', handleNotification);
+    socketService.on('friend:changed', handleFriendChanged);
     socketService.on('user:updated', handleUserUpdated);
     socketService.on('connect', handleConnect);
     return () => {
-      socketService.off('notification:new', handleNotification);
+      socketService.off('friend:changed', handleFriendChanged);
       socketService.off('user:updated', handleUserUpdated);
       socketService.off('connect', handleConnect);
     };
@@ -168,6 +162,24 @@ export function useFriends() {
     [actionLoading, fetchFriendRequests]
   );
 
+  const cancelFriendRequest = useCallback(
+    async (requestId: string) => {
+      if (actionLoading) return;
+      setActionLoading(`cancel-${requestId}`);
+      try {
+        await friendService.cancelFriendRequest(requestId);
+        setSentRequests((prev) => prev.filter((r) => r._id !== requestId));
+      } catch (err: unknown) {
+        // Accepted or declined meanwhile (404): the lists show what happened
+        await fetchAll();
+        throw new Error(getErrorMessage(err, 'Không thể thu hồi lời mời'));
+      } finally {
+        setActionLoading(null);
+      }
+    },
+    [actionLoading, fetchAll]
+  );
+
   const removeFriend = useCallback(
     async (friendId: string) => {
       if (actionLoading) return;
@@ -196,6 +208,7 @@ export function useFriends() {
     sendFriendRequest,
     acceptFriendRequest,
     declineFriendRequest,
+    cancelFriendRequest,
     removeFriend,
     refetch: fetchAll,
   };

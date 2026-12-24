@@ -2,6 +2,7 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { UsersController } from '../src/users/users.controller';
 import { UsersService } from '../src/users/users.service';
 import { JwtAuthGuard } from 'src/auth/jwt-auth.guard';
+import { FriendGraphService } from '../src/friend/friend-graph.service';
 import type {
   AuthenticatedRequest,
   AuthenticatedUser,
@@ -22,6 +23,11 @@ describe('UsersController (Security & Functionality)', () => {
     create: jest.fn(),
   };
 
+  const mockFriendGraph = {
+    mutualCounts: jest.fn(),
+    profileCard: jest.fn(),
+  };
+
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
       controllers: [UsersController],
@@ -30,6 +36,7 @@ describe('UsersController (Security & Functionality)', () => {
           provide: UsersService,
           useValue: mockUsersService,
         },
+        { provide: FriendGraphService, useValue: mockFriendGraph },
       ],
     })
       .overrideGuard(JwtAuthGuard)
@@ -70,33 +77,44 @@ describe('UsersController (Security & Functionality)', () => {
       expect(mockUsersService.findOwnProfile).toHaveBeenCalledWith('user1');
     });
 
-    it('should find users via findAll with bounded pagination query', async () => {
+    it('should find users via findAll with bounded pagination query and mutual friend counts', async () => {
       const paginatedResult = {
-        data: [{ _id: 'user1', username: 'user1' }],
-        total: 1,
+        data: [
+          { _id: 'user1', username: 'user1' },
+          { _id: 'user3', username: 'user3' },
+        ],
+        total: 2,
         page: 1,
         limit: 20,
         totalPages: 1,
       };
       mockUsersService.findAll.mockResolvedValue(paginatedResult);
+      mockFriendGraph.mutualCounts.mockResolvedValue(new Map([['user1', 4]]));
 
       const queryDto = { page: 1, limit: 20, search: 'test' };
-      const result = await controller.findAll(queryDto);
-      expect(result).toEqual(paginatedResult);
+      const result = await controller.findAll(asReq({ id: 'me' }), queryDto);
+      expect(result).toEqual({
+        ...paginatedResult,
+        data: [
+          { _id: 'user1', username: 'user1', mutualFriendCount: 4 },
+          { _id: 'user3', username: 'user3', mutualFriendCount: 0 },
+        ],
+      });
       expect(mockUsersService.findAll).toHaveBeenCalledWith(queryDto);
+      // The viewer comes from the session, never from the query
+      expect(mockFriendGraph.mutualCounts).toHaveBeenCalledWith('me', [
+        'user1',
+        'user3',
+      ]);
     });
 
-    it('should find public profile via findOne', async () => {
-      const publicUser = {
-        _id: 'user2',
-        username: 'user2',
-        displayName: 'User Two',
-      };
-      mockUsersService.findPublicProfile.mockResolvedValue(publicUser);
+    it('should answer findOne with the profile card as the caller sees it', async () => {
+      const card = { _id: 'user2', username: 'user2', relation: 'none' };
+      mockFriendGraph.profileCard.mockResolvedValue(card);
 
-      const result = await controller.findOne('user2');
-      expect(result).toEqual(publicUser);
-      expect(mockUsersService.findPublicProfile).toHaveBeenCalledWith('user2');
+      const result = await controller.findOne('user2', asReq({ id: 'me' }));
+      expect(result).toEqual(card);
+      expect(mockFriendGraph.profileCard).toHaveBeenCalledWith('me', 'user2');
     });
   });
 });
